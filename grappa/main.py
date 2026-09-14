@@ -1062,6 +1062,12 @@ def _print_messages_text(messages_result: Iterable[MessageInfo]) -> None:
                 if index in poll.correct_option_ids:
                     result += " [correct]"
                 click.echo(f"  {index + 1}. {option.text or '(no text)'}: {result}")
+                for voter in option.voters:
+                    who = voter.name or str(voter.user_id)
+                    if voter.username:
+                        who += f" (@{voter.username})"
+                    when = voter.date.strftime("%Y-%m-%d %H:%M") if voter.date else "?"
+                    click.echo(f"     - {who} {when}")
             if poll.explanation:
                 click.echo(f"explanation: {poll.explanation}")
         if message.downloaded_media_path:

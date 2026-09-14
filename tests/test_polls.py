@@ -10,6 +10,7 @@ from pyrogram.enums import MessageMediaType, PollType
 from pyrogram.types import FormattedText, Poll, PollOption
 
 from grappa.client.telegram_client import TelegramClient
+from grappa.data.models import PollVoterInfo
 from grappa.main import _print_messages, _print_messages_text
 from grappa.message_parser import MessageManager
 from grappa.storage.cache_storage import CacheStorage
@@ -78,6 +79,45 @@ def test_poll_conversion(poll_message):
 
 
 @pytest.mark.asyncio
+async def test_public_poll_voters_fetched(poll_message, mock_settings):
+    """Attach voters of a public poll to its options, following pagination."""
+    vote = SimpleNamespace(
+        peer=SimpleNamespace(user_id=1), options=[b"7", b"12"], date=1789000000
+    )
+    single = SimpleNamespace(
+        peer=SimpleNamespace(user_id=2), option=b"7", date=1789000060
+    )
+    chat_vote = SimpleNamespace(peer=SimpleNamespace(channel_id=5), option=b"7", date=0)
+    pages = [
+        SimpleNamespace(
+            votes=[vote, chat_vote],
+            users=[
+                SimpleNamespace(id=1, first_name="Ann", last_name="Lee", username="ann")
+            ],
+            next_offset="p2",
+        ),
+        SimpleNamespace(votes=[single], users=[], next_offset=None),
+    ]
+    with patch(
+        "grappa.client.telegram_client.get_settings", return_value=mock_settings
+    ):
+        tg = TelegramClient()
+    tg._client = Mock()
+    tg._client.resolve_peer = AsyncMock(return_value="peer")
+    tg._client.invoke = AsyncMock(side_effect=pages)
+    await tg._attach_poll_voters(-100123, poll_message)
+    poll = poll_message.poll
+    assert tg._client.invoke.call_count == 2
+    assert tg._client.invoke.call_args_list[1].args[0].offset == "p2"
+    assert [v.user_id for v in poll.options[0].voters] == [1, 2]
+    assert [v.user_id for v in poll.options[1].voters] == [1]
+    assert poll.options[0].voters[0].name == "Ann Lee"
+    assert poll.options[0].voters[0].username == "ann"
+    assert poll.options[0].voters[1].name is None
+    assert poll.options[0].voters[0].date == datetime.fromtimestamp(1789000000)
+
+
+@pytest.mark.asyncio
 async def test_poll_cache_upgrade_and_refresh(poll_message, tmp_path, mock_settings):
     """Load legacy messages, then persist and replace poll results by ID."""
     with patch("grappa.storage.cache_storage.get_settings", return_value=mock_settings):
@@ -99,6 +139,12 @@ async def test_poll_cache_upgrade_and_refresh(poll_message, tmp_path, mock_setti
 def test_poll_output(poll_message, capsys):
     """Show all answers, including zero votes and the user's chosen answer."""
     poll_message.text = poll_message.poll.description
+    poll_message.poll.options[0].voters = [
+        PollVoterInfo(
+            user_id=1, name="Ann Lee", username="ann", date=datetime(2026, 9, 8, 16, 29)
+        ),
+        PollVoterInfo(user_id=2, date=datetime(2026, 9, 8, 16, 30)),
+    ]
     _print_messages_text([poll_message])
     output = capsys.readouterr().out
     assert "poll: Which tool?" in output
@@ -106,6 +152,8 @@ def test_poll_output(poll_message, capsys):
     assert "voters: 2" in output
     assert "public, multiple answers, revoting allowed" in output
     assert "1. Codex: 2 votes (100%) [chosen]" in output
+    assert "     - Ann Lee (@ann) 2026-09-08 16:29" in output
+    assert "     - 2 2026-09-08 16:30" in output
     assert "2. Other: 0 votes (0%)" in output
     assert "not downloaded" not in output
     _print_messages([poll_message], title="Messages")

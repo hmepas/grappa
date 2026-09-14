@@ -1,5 +1,6 @@
 """Main Telegram client implementation."""
 
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
@@ -19,8 +20,11 @@ from grappa.data.models import (
     MessageInfo,
     PollInfo,
     PollOptionInfo,
+    PollVoterInfo,
     UserInfo,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TelegramClient:
@@ -266,8 +270,60 @@ class TelegramClient:
         async for message in client.get_chat_history(**kwargs):
             if stop_before_id is not None and getattr(message, "id") <= stop_before_id:
                 break
-            messages.append(self._convert_message_to_info(message))
+            info = self._convert_message_to_info(message)
+            if info.poll is not None and info.poll.is_anonymous is False:
+                await self._attach_poll_voters(chat_id, info)
+            messages.append(info)
         return messages
+
+    async def _attach_poll_voters(
+        self, chat_id: Union[int, str], message: MessageInfo
+    ) -> None:
+        """Fill per-option voter lists of a public poll via messages.GetPollVotes."""
+        client = cast(Any, self._client)
+        poll = cast(PollInfo, message.poll)
+        options_by_id = {option.persistent_id: option for option in poll.options}
+        try:
+            peer = await client.resolve_peer(chat_id)
+            offset: Optional[str] = None
+            while True:
+                result = await client.invoke(
+                    functions.messages.GetPollVotes(
+                        peer=peer, id=message.id, limit=100, offset=offset
+                    )
+                )
+                users = {user.id: user for user in getattr(result, "users", [])}
+                for vote in getattr(result, "votes", []):
+                    user_id = getattr(vote.peer, "user_id", None)
+                    if user_id is None:
+                        continue
+                    user = users.get(user_id)
+                    name = " ".join(
+                        part
+                        for part in (
+                            getattr(user, "first_name", None),
+                            getattr(user, "last_name", None),
+                        )
+                        if part
+                    )
+                    voter = PollVoterInfo(
+                        user_id=user_id,
+                        name=name or None,
+                        username=getattr(user, "username", None),
+                        date=datetime.fromtimestamp(vote.date),
+                    )
+                    raw_options = getattr(vote, "options", None) or [vote.option]
+                    for raw_option in raw_options:
+                        option = options_by_id.get(raw_option.decode())
+                        if option is not None:
+                            option.voters.append(voter)
+                offset = getattr(result, "next_offset", None)
+                if not offset or not getattr(result, "votes", None):
+                    break
+        except Exception as exc:
+            logger.warning(
+                "Could not fetch voters of poll in message %s: %s", message.id, exc
+            )
 
     async def search_messages(
         self,

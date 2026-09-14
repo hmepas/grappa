@@ -101,6 +101,15 @@ class FolderInfo(BaseModel):
         return len(set(self.explicit_chat_ids))
 
 
+class PollVoterInfo(BaseModel):
+    """One voter of a public (non-anonymous) poll option."""
+
+    user_id: int
+    name: Optional[str] = None
+    username: Optional[str] = None
+    date: Optional[datetime] = None
+
+
 class PollOptionInfo(BaseModel):
     """One poll answer and its results at download time."""
 
@@ -108,6 +117,9 @@ class PollOptionInfo(BaseModel):
     text: Optional[str] = None
     voter_count: Optional[int] = None
     vote_percentage: Optional[int] = None
+    voters: list[PollVoterInfo] = Field(
+        default_factory=list, description="Voters of public polls, empty if anonymous"
+    )
 
 
 class PollInfo(BaseModel):
