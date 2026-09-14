@@ -137,7 +137,13 @@ class MessageManager:
         for chat_id in chat_ids:
             messages = await self.storage.load_messages(chat_id)
             for message in messages:
-                if message.text and normalized in message.text.lower():
+                texts = [message.text or ""]
+                if message.poll:
+                    texts.extend(
+                        [message.poll.question or "", message.poll.description or ""]
+                    )
+                    texts.extend(option.text or "" for option in message.poll.options)
+                if any(normalized in text.lower() for text in texts if text):
                     found.append(message)
                     if len(found) >= limit:
                         return found
@@ -176,7 +182,7 @@ class MessageManager:
     ) -> List[MessageInfo]:
         updated: List[MessageInfo] = []
         for message in messages:
-            if not message.media_type:
+            if not message.media_type or message.media_type == "poll":
                 updated.append(message)
                 continue
             if message.downloaded_media_path and message.downloaded_media_path.exists():

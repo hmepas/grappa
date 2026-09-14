@@ -1002,7 +1002,10 @@ def _print_messages(messages_result: Iterable[MessageInfo], title: str) -> None:
     table.add_column("Text", style="white")
 
     for message in messages_list_result:
-        text = (message.text or "").replace("\n", " ")
+        text = message.text or ""
+        if message.poll and message.poll.question:
+            text = message.poll.question
+        text = text.replace("\n", " ")
         if len(text) > 120:
             text = text[:117] + "..."
         table.add_row(
@@ -1030,9 +1033,40 @@ def _print_messages_text(messages_result: Iterable[MessageInfo]) -> None:
         click.echo(header)
         if message.text:
             click.echo(message.text)
+        if message.poll:
+            poll = message.poll
+            click.echo(f"poll: {poll.question or '(no question)'}")
+            if poll.description and poll.description != message.text:
+                click.echo(poll.description)
+            status = ["closed" if poll.is_closed else "open"]
+            if poll.type:
+                status.append(poll.type)
+            for value, yes, no in (
+                (poll.is_anonymous, "anonymous", "public"),
+                (poll.allows_multiple_answers, "multiple answers", "single answer"),
+                (poll.allows_revoting, "revoting allowed", "revoting disabled"),
+            ):
+                if value is not None:
+                    status.append(yes if value else no)
+            click.echo(
+                f"status: {', '.join(status)}; "
+                f"voters: {poll.total_voter_count if poll.total_voter_count is not None else '?'}"
+            )
+            for index, option in enumerate(poll.options):
+                count = option.voter_count if option.voter_count is not None else "?"
+                result = f"{count} votes"
+                if option.vote_percentage is not None:
+                    result += f" ({option.vote_percentage}%)"
+                if index in poll.chosen_option_ids:
+                    result += " [chosen]"
+                if index in poll.correct_option_ids:
+                    result += " [correct]"
+                click.echo(f"  {index + 1}. {option.text or '(no text)'}: {result}")
+            if poll.explanation:
+                click.echo(f"explanation: {poll.explanation}")
         if message.downloaded_media_path:
             click.echo(f"media: {message.downloaded_media_path}")
-        elif message.media_type:
+        elif message.media_type and not message.poll:
             click.echo(f"media: <{message.media_type}: not downloaded>")
         click.echo("")
     if not printed:

@@ -13,7 +13,14 @@ from pyrogram.raw import types as raw_types
 from pyrogram.types import Chat
 
 from grappa.config import get_settings
-from grappa.data.models import ChatInfo, FolderInfo, MessageInfo, UserInfo
+from grappa.data.models import (
+    ChatInfo,
+    FolderInfo,
+    MessageInfo,
+    PollInfo,
+    PollOptionInfo,
+    UserInfo,
+)
 
 
 class TelegramClient:
@@ -464,6 +471,7 @@ class TelegramClient:
         text = getattr(message, "text", None) or getattr(message, "caption", None)
         reply_to = getattr(message, "reply_to_message", None)
         media_obj = getattr(message, media_type, None) if media_type else None
+        poll = getattr(message, "poll", None)
 
         return MessageInfo(
             id=getattr(message, "id"),
@@ -475,6 +483,35 @@ class TelegramClient:
             media_type=media_type,
             media_file_id=getattr(media_obj, "file_id", None),
             media_file_name=getattr(media_obj, "file_name", None),
+            poll=self._convert_poll_to_info(poll) if poll is not None else None,
+        )
+
+    def _convert_poll_to_info(self, poll: Any) -> PollInfo:
+        """Keep poll data separately from the message text/caption."""
+        return PollInfo(
+            id=poll.id,
+            question=poll.question.text if poll.question else None,
+            description=poll.description.text if poll.description else None,
+            options=[
+                PollOptionInfo(
+                    persistent_id=option.persistent_id,
+                    text=option.text.text if option.text else None,
+                    voter_count=option.voter_count,
+                    vote_percentage=option.vote_percentage,
+                )
+                for option in poll.options
+            ],
+            total_voter_count=poll.total_voter_count,
+            is_closed=poll.is_closed,
+            is_anonymous=poll.is_anonymous,
+            type=poll.type.value if poll.type else None,
+            allows_multiple_answers=poll.allows_multiple_answers,
+            allows_revoting=poll.allows_revoting,
+            chosen_option_ids=poll.chosen_option_ids or [],
+            correct_option_ids=poll.correct_option_ids or [],
+            explanation=poll.explanation.text if poll.explanation else None,
+            open_period=poll.open_period,
+            close_date=poll.close_date,
         )
 
     def _find_dialog_top_message(

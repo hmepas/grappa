@@ -101,6 +101,35 @@ class FolderInfo(BaseModel):
         return len(set(self.explicit_chat_ids))
 
 
+class PollOptionInfo(BaseModel):
+    """One poll answer and its results at download time."""
+
+    persistent_id: str
+    text: Optional[str] = None
+    voter_count: Optional[int] = None
+    vote_percentage: Optional[int] = None
+
+
+class PollInfo(BaseModel):
+    """Poll contents and results returned by Telegram."""
+
+    id: str
+    question: Optional[str] = None
+    description: Optional[str] = None
+    options: list[PollOptionInfo] = Field(default_factory=list)
+    total_voter_count: Optional[int] = None
+    is_closed: bool = False
+    is_anonymous: Optional[bool] = None
+    type: Optional[str] = None
+    allows_multiple_answers: Optional[bool] = None
+    allows_revoting: Optional[bool] = None
+    chosen_option_ids: list[int] = Field(default_factory=list)
+    correct_option_ids: list[int] = Field(default_factory=list)
+    explanation: Optional[str] = None
+    open_period: Optional[int] = None
+    close_date: Optional[datetime] = None
+
+
 class MessageInfo(BaseModel):
     """Information about a Telegram message."""
 
@@ -123,6 +152,9 @@ class MessageInfo(BaseModel):
     )
     downloaded_media_path: Optional[Path] = Field(
         default=None, description="Local downloaded media path"
+    )
+    poll: Optional[PollInfo] = Field(
+        default=None, description="Poll contents and results"
     )
 
     def get_message_link(self, chat_username: Optional[str] = None) -> Optional[str]:
