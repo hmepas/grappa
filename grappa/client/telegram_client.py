@@ -13,6 +13,7 @@ from pyrogram.raw import functions
 from pyrogram.raw import types as raw_types
 from pyrogram.types import Chat
 
+from grappa.channel_discovery import ChannelDiscovery
 from grappa.config import get_settings
 from grappa.data.models import (
     ChatInfo,
@@ -324,6 +325,13 @@ class TelegramClient:
             logger.warning(
                 "Could not fetch voters of poll in message %s: %s", message.id, exc
             )
+
+    @property
+    def channel_discovery(self) -> ChannelDiscovery:
+        """Build a channel discovery service for this connected session."""
+        if self._client is None or not self._is_connected:
+            raise RuntimeError("Client not connected")
+        return ChannelDiscovery(self._client)
 
     async def search_messages(
         self,

@@ -7,9 +7,12 @@ from typing import Any, Callable, Iterable, Optional
 
 import click
 from pydantic import ValidationError
+from pyrogram.errors import RPCError
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
+from grappa.channel_discovery import ChannelResult
 from grappa.chat_manager import ChatManager
 from grappa.client import TelegramClient
 from grappa.config import GLOBAL_ENV_FILE, get_settings
@@ -99,6 +102,67 @@ async def test_connection() -> None:
             )
     except Exception as e:
         console.print(f"❌ Connection failed: {e}", style="red")
+
+
+@cli.group()
+def channels() -> None:
+    """Discover public channels you don't subscribe to."""
+
+
+@channels.command("search")
+@click.argument("query")
+@click.option(
+    "--posts", is_flag=True, help="Search public post text, not channel names"
+)
+@click.option("--limit", type=click.IntRange(min=1), default=20, show_default=True)
+async def channels_search(query: str, posts: bool, limit: int) -> None:
+    """Find public channels by name, @username, or post text."""
+    partial_reason = None
+    try:
+        async with TelegramClient() as client:
+            discovery = client.channel_discovery
+            if posts:
+                outcome = await discovery.search_posts(query, limit)
+                results, partial_reason = outcome.channels, outcome.partial_reason
+            else:
+                results = await discovery.search(query, limit)
+    except (ValueError, RPCError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+    _print_discovered_channels(results)
+    if partial_reason:
+        click.echo(f"Partial results: {partial_reason}", err=True)
+
+
+@channels.command("similar")
+@click.argument("username")
+@click.option("--limit", type=click.IntRange(min=1), default=20, show_default=True)
+async def channels_similar(username: str, limit: int) -> None:
+    """Find public channels similar to USERNAME."""
+    try:
+        async with TelegramClient() as client:
+            results = await client.channel_discovery.similar(username, limit)
+    except (ValueError, RPCError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+    _print_discovered_channels(results)
+
+
+def _print_discovered_channels(results: list[ChannelResult]) -> None:
+    if not results:
+        console.print("No matching channels outside your subscriptions", style="yellow")
+        return
+    table = Table(title="Public channels")
+    table.add_column("Title")
+    table.add_column("Username")
+    table.add_column("Subscribers", justify="right")
+    table.add_column("Link")
+    for result in results:
+        table.add_row(
+            Text(result.title),
+            Text(f"@{result.username}"),
+            "" if result.participants_count is None else str(result.participants_count),
+            result.url,
+        )
+    console.print(table)
 
 
 @cli.group()
