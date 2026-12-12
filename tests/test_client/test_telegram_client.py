@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pyrogram.raw import functions
+from pyrogram.raw import types as raw_types
 
 from grappa.client.telegram_client import TelegramClient
 from grappa.data.models import MessageInfo, UserInfo
@@ -171,6 +173,135 @@ class TestTelegramClient:
         assert consumed == [5, 4, 3]
 
     @pytest.mark.asyncio
+    async def test_get_chat_messages_passes_max_id(self, client):
+        """max_id is forwarded to get_chat_history for paging."""
+        seen: dict = {}
+
+        def get_chat_history(**kwargs):
+            seen.update(kwargs)
+
+            async def generator():
+                yield make_raw_message(9)
+
+            return generator()
+
+        client._client = MagicMock()
+        client._client.get_chat_history = get_chat_history
+        client._is_connected = True
+
+        messages = await client.get_chat_messages(chat_id=-100123, limit=10, max_id=9)
+
+        assert [m.id for m in messages] == [9]
+        assert seen == {"chat_id": -100123, "limit": 10, "max_id": 9}
+
+    @pytest.mark.asyncio
+    async def test_search_in_chat_passes_offset_dates_and_sender(self, client):
+        """In-chat search forwards paging offset, date bounds and sender."""
+        seen: dict = {}
+
+        def search_messages(**kwargs):
+            seen.update(kwargs)
+
+            async def generator():
+                yield make_raw_message(4)
+
+            return generator()
+
+        client._client = MagicMock()
+        client._client.search_messages = search_messages
+        client._is_connected = True
+        since = datetime(2015, 1, 1, tzinfo=timezone.utc)
+        until = datetime(2016, 1, 1, tzinfo=timezone.utc)
+
+        messages = await client.search_messages(
+            "coffee",
+            chat_id=-100123,
+            limit=50,
+            offset_id=5,
+            min_date=since,
+            max_date=until,
+            from_user_id=77,
+        )
+
+        assert [m.id for m in messages] == [4]
+        assert seen == {
+            "chat_id": -100123,
+            "query": "coffee",
+            "limit": 50,
+            "offset_id": 5,
+            "min_date": since,
+            "max_date": until,
+            "from_user": 77,
+        }
+
+    @pytest.mark.asyncio
+    async def test_search_global_messages_builds_offsets(self, client):
+        """Global search sends one SearchGlobal page with the given offsets."""
+        offset_peer = SimpleNamespace(channel_id=123)
+        client._client = MagicMock()
+        client._client.invoke = AsyncMock(return_value="raw-result")
+        client._client.resolve_peer = AsyncMock(return_value=offset_peer)
+        client._is_connected = True
+        since = datetime(2015, 1, 1, tzinfo=timezone.utc)
+        offset_date = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+        with patch(
+            "grappa.client.telegram_client.pyrogram_utils.parse_messages",
+            AsyncMock(return_value=[make_raw_message(3)]),
+        ) as parse:
+            messages = await client.search_global_messages(
+                "coffee",
+                limit=500,
+                min_date=since,
+                offset_date=offset_date,
+                offset_chat_id=-100123,
+                offset_id=4,
+            )
+
+        assert [m.id for m in messages] == [3]
+        request = client._client.invoke.await_args.args[0]
+        assert request.q == "coffee"
+        assert request.limit == 100
+        assert request.min_date == int(since.timestamp())
+        assert request.max_date == 0
+        assert request.offset_rate == int(offset_date.timestamp())
+        assert request.offset_peer is offset_peer
+        assert request.offset_id == 4
+        client._client.resolve_peer.assert_awaited_once_with(-100123)
+        parse.assert_awaited_once_with(client._client, "raw-result", replies=0)
+
+    @pytest.mark.asyncio
+    async def test_search_global_first_page_uses_empty_peer(self, client):
+        """Without offsets the first page starts from an empty peer."""
+        client._client = MagicMock()
+        client._client.invoke = AsyncMock(return_value="raw-result")
+        client._client.resolve_peer = AsyncMock()
+        client._is_connected = True
+
+        with patch(
+            "grappa.client.telegram_client.pyrogram_utils.parse_messages",
+            AsyncMock(return_value=[]),
+        ):
+            assert await client.search_global_messages("coffee") == []
+
+        request = client._client.invoke.await_args.args[0]
+        assert type(request.offset_peer).__name__ == "InputPeerEmpty"
+        assert request.offset_rate == 0 and request.offset_id == 0
+        client._client.resolve_peer.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_delete_messages(self, client):
+        """Deletion is delegated to Pyrogram with the revoke flag."""
+        client._client = MagicMock()
+        client._client.delete_messages = AsyncMock(return_value=2)
+        client._is_connected = True
+
+        assert await client.delete_messages(-100123, [1, 2], revoke=False) == 2
+        client._client.delete_messages.assert_awaited_once_with(
+            chat_id=-100123, message_ids=[1, 2], revoke=False
+        )
+
+    @pytest.mark.asyncio
     async def test_get_archived_chat_ids_paginates(self, client):
         """Archive listing keeps requesting pages until a short page arrives."""
         page1 = make_dialogs_page(list(range(1, 101)))
@@ -293,3 +424,253 @@ class TestTelegramClient:
 
         with pytest.raises(RuntimeError, match="Client not connected"):
             await client.get_chat_info(123)
+
+    @pytest.mark.asyncio
+    async def test_injected_client_is_not_started_or_stopped(
+        self, mock_settings, mock_pyrogram_client
+    ):
+        """An injected client is used as is; the caller owns its lifecycle."""
+        mock_pyrogram_client.get_me.return_value = SimpleNamespace(
+            id=42, username=None, first_name=None, last_name=None, phone_number=None
+        )
+        client = TelegramClient(settings=mock_settings, client=mock_pyrogram_client)
+
+        async with client as c:
+            assert (await c.get_me()).id == 42
+
+        mock_pyrogram_client.start.assert_not_called()
+        mock_pyrogram_client.stop.assert_not_called()
+        assert client._me_id == 42
+
+
+def make_folder_filter(**flags) -> raw_types.DialogFilter:
+    """Build a raw folder with one pinned, one included and one excluded peer."""
+    return raw_types.DialogFilter(
+        id=5,
+        title=raw_types.TextWithEntities(text="Work", entities=[]),
+        pinned_peers=[raw_types.InputPeerUser(user_id=1, access_hash=11)],
+        include_peers=[raw_types.InputPeerUser(user_id=2, access_hash=22)],
+        exclude_peers=[raw_types.InputPeerUser(user_id=3, access_hash=33)],
+        emoticon="💼",
+        **flags,
+    )
+
+
+def make_raw_user(user_id: int, **flags) -> raw_types.User:
+    """Build a raw Telegram user."""
+    return raw_types.User(
+        id=user_id, first_name=f"User{user_id}", username=f"user{user_id}", **flags
+    )
+
+
+class TestChatAndContactActions:
+    """Tests for chat organizing and contact methods."""
+
+    @pytest.fixture
+    def client(self, mock_settings):
+        """Create a connected client over a mocked Pyrogram client."""
+        client = TelegramClient(settings=mock_settings, client=MagicMock())
+        client._is_connected = True
+        client._client.invoke = AsyncMock()
+        client._client.resolve_peer = AsyncMock(
+            side_effect=lambda chat_id: raw_types.InputPeerUser(
+                user_id=chat_id, access_hash=chat_id * 11
+            )
+        )
+        return client
+
+    @pytest.mark.asyncio
+    async def test_dialog_state_is_copied(self, client):
+        """Mute, unread count and last message date come from the dialog."""
+        date = datetime(2026, 7, 1, tzinfo=timezone.utc)
+
+        def make_dialog(chat_id, mute_until, unread, top_message):
+            return SimpleNamespace(
+                chat=SimpleNamespace(
+                    id=chat_id, type=SimpleNamespace(value="private"), title="Chat"
+                ),
+                raw=SimpleNamespace(
+                    notify_settings=raw_types.PeerNotifySettings(mute_until=mute_until)
+                ),
+                unread_messages_count=unread,
+                top_message=top_message,
+            )
+
+        dialogs = [
+            make_dialog(1, 2**31 - 1, 3, SimpleNamespace(date=date)),
+            make_dialog(2, 1_000, 0, None),
+            make_dialog(3, None, 7, SimpleNamespace(date=date)),
+        ]
+
+        async def get_dialogs(limit):
+            for dialog in dialogs:
+                yield dialog
+
+        client._client.get_dialogs = get_dialogs
+
+        chats = await client.get_dialogs(limit=0)
+
+        assert [chat.is_muted for chat in chats] == [True, False, False]
+        assert [chat.unread_count for chat in chats] == [3, 0, 7]
+        assert [chat.last_message_date for chat in chats] == [date, None, date]
+
+    @pytest.mark.asyncio
+    async def test_mute_unmute_and_mark_read(self, client):
+        """Notification and read state go through Pyrogram helpers."""
+        until = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        client._client.update_chat_notifications = AsyncMock()
+        client._client.read_chat_history = AsyncMock()
+
+        await client.mute_chat(-100123, until)
+        await client.mute_chat(-100123)
+        await client.unmute_chat(-100123)
+        await client.mark_chat_read(-100123)
+
+        assert client._client.update_chat_notifications.await_args_list == [
+            ((-100123,), {"mute": True, "mute_until": until}),
+            ((-100123,), {"mute": True, "mute_until": None}),
+            ((-100123,), {"mute": False}),
+        ]
+        client._client.read_chat_history.assert_awaited_once_with(-100123)
+
+    @pytest.mark.asyncio
+    async def test_add_chats_to_folder_keeps_other_settings(self, client):
+        """New chats are included once; excluded ones stop being excluded."""
+        folder = make_folder_filter()
+        client._client.invoke.side_effect = [
+            raw_types.messages.DialogFilters(filters=[folder]),
+            True,
+        ]
+
+        await client.add_chats_to_folder(5, [1, 3, 4])
+
+        request = client._client.invoke.await_args_list[1].args[0]
+        assert isinstance(request, functions.messages.UpdateDialogFilter)
+        assert request.id == 5
+        sent = request.filter
+        assert [p.user_id for p in sent.pinned_peers] == [1]
+        assert [p.user_id for p in sent.include_peers] == [2, 3, 4]
+        assert sent.exclude_peers == []
+        assert sent.emoticon == "💼" and sent.title.text == "Work"
+
+    @pytest.mark.asyncio
+    async def test_remove_chats_from_explicit_folder(self, client):
+        """Removal drops pinned and included peers without excluding them."""
+        client._client.invoke.side_effect = [
+            raw_types.messages.DialogFilters(filters=[make_folder_filter()]),
+            True,
+        ]
+
+        await client.remove_chats_from_folder(5, [1, 2])
+
+        sent = client._client.invoke.await_args_list[1].args[0].filter
+        assert sent.pinned_peers == [] and sent.include_peers == []
+        assert [p.user_id for p in sent.exclude_peers] == [3]
+
+    @pytest.mark.asyncio
+    async def test_remove_chats_from_type_folder_excludes_them(self, client):
+        """A folder matching by chat type gets removed chats excluded."""
+        client._client.invoke.side_effect = [
+            raw_types.messages.DialogFilters(filters=[make_folder_filter(groups=True)]),
+            True,
+        ]
+
+        await client.remove_chats_from_folder(5, [2, 4])
+
+        sent = client._client.invoke.await_args_list[1].args[0].filter
+        assert [p.user_id for p in sent.include_peers] == []
+        assert [p.user_id for p in sent.exclude_peers] == [3, 2, 4]
+
+    @pytest.mark.asyncio
+    async def test_unknown_folder_is_rejected(self, client):
+        """Editing a folder that does not exist fails before any update."""
+        client._client.invoke.return_value = raw_types.messages.DialogFilters(
+            filters=[make_folder_filter()]
+        )
+
+        with pytest.raises(ValueError, match="Folder 9 not found"):
+            await client.add_chats_to_folder(9, [1])
+        assert client._client.invoke.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_get_contacts_reads_flags(self, client):
+        """Contacts carry contact, mutual and bot flags."""
+        client._client.invoke.return_value = raw_types.contacts.Contacts(
+            contacts=[],
+            saved_count=0,
+            users=[
+                make_raw_user(1, contact=True, mutual_contact=True, phone="7900"),
+                make_raw_user(2, contact=True, bot=True),
+            ],
+        )
+
+        contacts = await client.get_contacts()
+
+        request = client._client.invoke.await_args.args[0]
+        assert isinstance(request, functions.contacts.GetContacts)
+        flags = [(u.id, u.is_contact, u.is_mutual_contact, u.is_bot) for u in contacts]
+        assert flags == [(1, True, True, False), (2, True, False, True)]
+        assert contacts[0].phone == "7900" and contacts[0].username == "user1"
+
+    @pytest.mark.asyncio
+    async def test_get_blocked_users_paginates_and_skips_chats(self, client):
+        """Blocked list pages until a short page; blocked channels are skipped."""
+
+        def blocked(peer):
+            return raw_types.PeerBlocked(peer_id=peer, date=0)
+
+        first = raw_types.contacts.BlockedSlice(
+            count=101,
+            blocked=[blocked(raw_types.PeerUser(user_id=i)) for i in range(1, 100)]
+            + [blocked(raw_types.PeerChannel(channel_id=5))],
+            chats=[],
+            users=[make_raw_user(i) for i in range(1, 100)],
+        )
+        second = raw_types.contacts.BlockedSlice(
+            count=101,
+            blocked=[blocked(raw_types.PeerUser(user_id=100))],
+            chats=[],
+            users=[make_raw_user(100)],
+        )
+        client._client.invoke.side_effect = [first, second]
+
+        blocked = await client.get_blocked_users()
+
+        assert [user.id for user in blocked] == list(range(1, 101))
+        calls = client._client.invoke.await_args_list
+        assert [call.args[0].offset for call in calls] == [0, 100]
+
+    @pytest.mark.asyncio
+    async def test_search_users_puts_contacts_first(self, client):
+        """Users from my_results come first; channels and duplicates are dropped."""
+        client._client.invoke.return_value = raw_types.contacts.Found(
+            my_results=[raw_types.PeerUser(user_id=2)],
+            results=[
+                raw_types.PeerChannel(channel_id=9),
+                raw_types.PeerUser(user_id=1),
+                raw_types.PeerUser(user_id=2),
+            ],
+            chats=[],
+            users=[make_raw_user(1), make_raw_user(2, contact=True)],
+        )
+
+        found = await client.search_users("user", limit=5)
+
+        request = client._client.invoke.await_args.args[0]
+        assert (request.q, request.limit) == ("user", 5)
+        assert [(user.id, user.is_contact) for user in found] == [(2, True), (1, False)]
+
+    @pytest.mark.asyncio
+    async def test_block_unblock_and_delete_contacts(self, client):
+        """Blocking is per user; contacts are deleted in one request."""
+        client._client.block_user = AsyncMock()
+        client._client.unblock_user = AsyncMock()
+        client._client.delete_contacts = AsyncMock()
+
+        await client.block_user(1)
+        await client.unblock_user(2)
+        await client.delete_contacts([3, 4])
+
+        client._client.block_user.assert_awaited_once_with(1)
+        client._client.unblock_user.assert_awaited_once_with(2)
+        client._client.delete_contacts.assert_awaited_once_with([3, 4])

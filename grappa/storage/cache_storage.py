@@ -32,8 +32,7 @@ class CacheStorage:
 
     def __init__(self, data_dir: Optional[Path] = None) -> None:
         """Initialize storage under configured or provided data directory."""
-        settings = get_settings()
-        self.data_dir = data_dir or settings.app.data_dir
+        self.data_dir = data_dir or get_settings().app.data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.messages_dir.mkdir(parents=True, exist_ok=True)
 
@@ -124,6 +123,15 @@ class CacheStorage:
             existing[message.id] = message
         ordered = sorted(existing.values(), key=lambda m: (m.date, m.id))
         payload = [message.model_dump(mode="json") for message in ordered]
+        self._write_json(self.messages_file(chat_id), payload)
+
+    async def delete_messages(self, chat_id: int, message_ids: List[int]) -> None:
+        """Drop messages from a chat cache, if the chat is cached."""
+        if not self.messages_file(chat_id).exists():
+            return
+        removed = set(message_ids)
+        kept = [m for m in await self.load_messages(chat_id) if m.id not in removed]
+        payload = [message.model_dump(mode="json") for message in kept]
         self._write_json(self.messages_file(chat_id), payload)
 
     async def load_messages(self, chat_id: int) -> List[MessageInfo]:

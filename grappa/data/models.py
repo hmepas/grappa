@@ -16,6 +16,11 @@ class UserInfo(BaseModel):
     last_name: Optional[str] = Field(default=None, description="User's last name")
     phone: Optional[str] = Field(default=None, description="Phone number")
     is_self: bool = Field(default=False, description="Is this the current user")
+    is_contact: bool = Field(default=False, description="In the address book")
+    is_mutual_contact: bool = Field(
+        default=False, description="Both users have each other in contacts"
+    )
+    is_bot: bool = Field(default=False, description="Is a bot")
 
     @property
     def display_name(self) -> str:
@@ -62,6 +67,15 @@ class ChatInfo(BaseModel):
         default_factory=list, description="Telegram folder/filter names containing chat"
     )
     is_archived: bool = Field(default=False, description="Chat is in Telegram archive")
+    is_muted: Optional[bool] = Field(
+        default=None, description="Notifications are muted for the chat"
+    )
+    unread_count: Optional[int] = Field(
+        default=None, description="Unread messages in the dialog"
+    )
+    last_message_date: Optional[datetime] = Field(
+        default=None, description="Date of the last message in the dialog"
+    )
 
     @property
     def display_name(self) -> str:

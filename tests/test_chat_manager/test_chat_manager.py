@@ -8,7 +8,7 @@ import pytest
 from pyrogram.errors import FloodWait
 
 from grappa.chat_manager import ChatManager
-from grappa.data.models import ChatInfo
+from grappa.data.models import ChatInfo, FolderInfo
 from grappa.storage.cache_storage import CacheStorage
 
 
@@ -193,3 +193,85 @@ class TestSearchChats:
 
         by_username = await manager.search_chats("@hmepas")
         assert by_username and by_username[0].id == 69144218
+
+
+class TestCacheUpdates:
+    """Tests for mirroring Telegram changes into the cache."""
+
+    @pytest.fixture
+    async def manager(self, storage: CacheStorage) -> ChatManager:
+        """Provide a manager over a cache with three chats and two folders."""
+        await storage.save_folders(
+            [
+                FolderInfo(
+                    id=2, title="Work", explicit_chat_ids=[1], excluded_chat_ids=[3]
+                ),
+                FolderInfo(id=5, title="Groups", include_groups=True),
+            ]
+        )
+        manager = ChatManager(storage=storage)
+        await storage.save_chats(
+            manager._annotate_chats_with_folders(
+                [
+                    ChatInfo(id=1, title="Anna", type="private"),
+                    ChatInfo(id=-2, title="Team", type="group"),
+                    ChatInfo(id=3, title="Boris", type="private"),
+                ],
+                await storage.load_folders(),
+            )
+        )
+        return manager
+
+    async def chats(self, storage: CacheStorage) -> dict[int, ChatInfo]:
+        """Load cached chats by id."""
+        return {chat.id: chat for chat in await storage.load_chats()}
+
+    @pytest.mark.asyncio
+    async def test_update_cached_chats(
+        self, manager: ChatManager, storage: CacheStorage
+    ) -> None:
+        """Only selected chats get the new field values."""
+        await manager.update_cached_chats([1, 3], {"is_muted": True, "unread_count": 0})
+
+        chats = await self.chats(storage)
+        assert (chats[1].is_muted, chats[1].unread_count) == (True, 0)
+        assert chats[-2].is_muted is None and chats[3].is_muted is True
+
+    @pytest.mark.asyncio
+    async def test_remove_cached_chats(
+        self, manager: ChatManager, storage: CacheStorage
+    ) -> None:
+        """Removed chats disappear from cache."""
+        await manager.remove_cached_chats([-2])
+
+        assert set(await self.chats(storage)) == {1, 3}
+
+    @pytest.mark.asyncio
+    async def test_folder_membership_add_and_remove(
+        self, manager: ChatManager, storage: CacheStorage
+    ) -> None:
+        """Adding un-excludes chats; removing drops explicit membership."""
+        await manager.update_cached_folder_membership(2, [3, -2], included=True)
+
+        folder = (await storage.load_folders())[0]
+        assert (folder.explicit_chat_ids, folder.excluded_chat_ids) == ([1, 3, -2], [])
+        chats = await self.chats(storage)
+        assert chats[3].folder_names == ["Work"]
+        assert chats[-2].folder_ids == [2, 5]
+
+        await manager.update_cached_folder_membership(2, [1, -2], included=False)
+
+        folder = (await storage.load_folders())[0]
+        assert (folder.explicit_chat_ids, folder.excluded_chat_ids) == ([3], [])
+        chats = await self.chats(storage)
+        assert chats[1].folder_ids == [] and chats[-2].folder_ids == [5]
+
+    @pytest.mark.asyncio
+    async def test_removing_from_type_folder_excludes_chat(
+        self, manager: ChatManager, storage: CacheStorage
+    ) -> None:
+        """A folder matching by type keeps removed chats out via exclusion."""
+        await manager.update_cached_folder_membership(5, [-2], included=False)
+
+        assert (await storage.load_folders())[1].excluded_chat_ids == [-2]
+        assert (await self.chats(storage))[-2].folder_ids == []

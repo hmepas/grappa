@@ -7,6 +7,7 @@ from typing import List, Optional, Union
 from grappa.chat_manager import ChatManager
 from grappa.client import TelegramClient
 from grappa.config import get_settings
+from grappa.config.settings import Settings
 from grappa.data.models import MessageInfo
 from grappa.message_parser.markdown import md_to_telegram
 from grappa.storage.cache_storage import CacheStorage
@@ -20,12 +21,13 @@ class MessageManager:
         storage: Optional[CacheStorage] = None,
         chat_manager: Optional[ChatManager] = None,
         client: Optional[TelegramClient] = None,
+        settings: Optional[Settings] = None,
     ) -> None:
         """Initialize manager with optional dependencies."""
         self.storage = storage or CacheStorage()
         self.chat_manager = chat_manager or ChatManager(storage=self.storage)
         self.client = client
-        self.settings = get_settings()
+        self.settings = settings or get_settings()
 
     async def download_chat(
         self,
@@ -116,6 +118,22 @@ class MessageManager:
                 reply_to_message_id=reply_to_message_id,
                 disable_markup=not markdown,
             )
+
+    async def delete_messages(
+        self,
+        chat_ref: Union[int, str],
+        message_ids: List[int],
+        revoke: bool = True,
+    ) -> None:
+        """Delete messages in Telegram and drop them from the local cache."""
+        resolved = await self.chat_manager.resolve_chat(chat_ref)
+        async with self._client_context() as client:
+            if not isinstance(resolved, int):
+                resolved = (await client.get_chat_info(resolved)).id
+            await client.delete_messages(
+                chat_id=resolved, message_ids=message_ids, revoke=revoke
+            )
+        await self.storage.delete_messages(resolved, message_ids)
 
     async def search_cached_messages(
         self,

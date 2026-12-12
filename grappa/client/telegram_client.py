@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, List, Optional, Union, cast
 
 from pyrogram import Client
+from pyrogram import utils as pyrogram_utils
 from pyrogram.enums import ParseMode
 from pyrogram.errors import AuthKeyUnregistered, SessionExpired, SessionRevoked
 from pyrogram.raw import functions
@@ -15,6 +16,7 @@ from pyrogram.types import Chat
 
 from grappa.channel_discovery import ChannelDiscovery
 from grappa.config import get_settings
+from grappa.config.settings import Settings
 from grappa.data.models import (
     ChatInfo,
     FolderInfo,
@@ -31,15 +33,24 @@ logger = logging.getLogger(__name__)
 class TelegramClient:
     """Telegram client wrapper around Pyrogram."""
 
-    def __init__(self) -> None:
-        """Initialize the client with settings."""
-        self.settings = get_settings()
-        self._client: Optional[Client] = None
+    def __init__(
+        self, settings: Optional[Settings] = None, client: Optional[Client] = None
+    ) -> None:
+        """Initialize the client; an injected started client is owned by the caller."""
+        self.settings = settings or get_settings()
+        self._client: Optional[Client] = client
+        self._owns_client = client is None
         self._is_connected = False
         self._me_id: Optional[int] = None
 
     async def connect(self) -> None:
         """Connect to Telegram and authenticate."""
+        if not self._owns_client:
+            self._is_connected = True
+            if self._me_id is None:
+                self._me_id = (await self.get_me()).id
+            return
+
         if self._client is None:
             session_path = (
                 self.settings.app.session_dir
@@ -98,7 +109,7 @@ class TelegramClient:
         async for dialog in client.get_dialogs(limit=limit):
             chat_info = self._convert_chat_to_info(dialog.chat)
             chat_info = await self._enrich_chat_status_if_needed(chat_info)
-            dialogs.append(chat_info)
+            dialogs.append(self._with_dialog_state(chat_info, dialog))
 
         return dialogs
 
@@ -246,18 +257,218 @@ class TelegramClient:
         chat_info = self._convert_chat_to_info(chat)
         return await self._enrich_chat_status_if_needed(chat_info)
 
+    async def mute_chat(
+        self, chat_id: Union[int, str], until: Optional[datetime] = None
+    ) -> None:
+        """Mute chat notifications until a date, or forever when no date is given."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        await client.update_chat_notifications(chat_id, mute=True, mute_until=until)
+
+    async def unmute_chat(self, chat_id: Union[int, str]) -> None:
+        """Unmute chat notifications."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        await client.update_chat_notifications(chat_id, mute=False)
+
+    async def mark_chat_read(self, chat_id: Union[int, str]) -> None:
+        """Mark every message of a chat as read."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        await client.read_chat_history(chat_id)
+
+    async def add_chats_to_folder(
+        self, folder_id: int, chat_ids: List[Union[int, str]]
+    ) -> None:
+        """Include chats in a folder with a single UpdateDialogFilter request."""
+        await self._edit_folder_peers(folder_id, chat_ids, include=True)
+
+    async def remove_chats_from_folder(
+        self, folder_id: int, chat_ids: List[Union[int, str]]
+    ) -> None:
+        """Drop chats from a folder with a single UpdateDialogFilter request.
+
+        Folders that also match chats by type get the chats excluded explicitly,
+        otherwise they would stay in the folder.
+        """
+        await self._edit_folder_peers(folder_id, chat_ids, include=False)
+
+    async def get_contacts(self) -> List[UserInfo]:
+        """Get the address book."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        result = await client.invoke(functions.contacts.GetContacts(hash=0))
+        return [
+            self._convert_raw_user_to_info(user)
+            for user in getattr(result, "users", []) or []
+        ]
+
+    async def get_blocked_users(self) -> List[UserInfo]:
+        """Get blocked users; blocked chats and channels are skipped."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        page_size = 100
+        offset = 0
+        users: List[UserInfo] = []
+        while True:
+            result = await client.invoke(
+                functions.contacts.GetBlocked(offset=offset, limit=page_size)
+            )
+            blocked = list(getattr(result, "blocked", []) or [])
+            raw_users = {user.id: user for user in getattr(result, "users", []) or []}
+            for entry in blocked:
+                user_id = getattr(getattr(entry, "peer_id", None), "user_id", None)
+                if user_id in raw_users:
+                    users.append(self._convert_raw_user_to_info(raw_users[user_id]))
+            if len(blocked) < page_size:
+                break
+            offset += len(blocked)
+        return users
+
+    async def search_users(self, query: str, limit: int = 20) -> List[UserInfo]:
+        """Search users by name or username via contacts.Search.
+
+        Matches from the address book come first, then global results.
+        """
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        result = await client.invoke(functions.contacts.Search(q=query, limit=limit))
+        raw_users = {user.id: user for user in getattr(result, "users", []) or []}
+        peers = list(getattr(result, "my_results", []) or []) + list(
+            getattr(result, "results", []) or []
+        )
+        user_ids = [getattr(peer, "user_id", None) for peer in peers]
+        found = [
+            self._convert_raw_user_to_info(raw_users[user_id])
+            for user_id in dict.fromkeys(user_ids)
+            if user_id in raw_users
+        ]
+        return found[:limit]
+
+    async def block_user(self, user_id: Union[int, str]) -> None:
+        """Block a user."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        await client.block_user(user_id)
+
+    async def unblock_user(self, user_id: Union[int, str]) -> None:
+        """Unblock a user."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        await client.unblock_user(user_id)
+
+    async def delete_contacts(self, user_ids: List[Union[int, str]]) -> None:
+        """Delete users from the address book with a single request."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        await client.delete_contacts(list(user_ids))
+
+    async def _edit_folder_peers(
+        self, folder_id: int, chat_ids: List[Union[int, str]], include: bool
+    ) -> None:
+        """Rewrite peer lists of one folder, keeping its other settings."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        raw_result = await client.invoke(functions.messages.GetDialogFilters())
+        raw_filters = getattr(raw_result, "filters", raw_result)
+        raw_filter = next(
+            (item for item in raw_filters if getattr(item, "id", None) == folder_id),
+            None,
+        )
+        if raw_filter is None:
+            raise ValueError(f"Folder {folder_id} not found")
+
+        peers = [await client.resolve_peer(chat_id) for chat_id in chat_ids]
+        ids = {self._input_peer_to_chat_id(peer) for peer in peers}
+
+        def without(existing: List[Any]) -> List[Any]:
+            return [p for p in existing if self._input_peer_to_chat_id(p) not in ids]
+
+        exclude_peers = getattr(raw_filter, "exclude_peers", None)
+        if include:
+            present = raw_filter.pinned_peers + raw_filter.include_peers
+            present_ids = {self._input_peer_to_chat_id(peer) for peer in present}
+            raw_filter.include_peers += [
+                p for p in peers if self._input_peer_to_chat_id(p) not in present_ids
+            ]
+            if exclude_peers is not None:
+                raw_filter.exclude_peers = without(exclude_peers)
+        else:
+            raw_filter.pinned_peers = without(raw_filter.pinned_peers)
+            raw_filter.include_peers = without(raw_filter.include_peers)
+            matches_by_type = any(
+                getattr(raw_filter, flag, False)
+                for flag in ("contacts", "non_contacts", "groups", "broadcasts", "bots")
+            )
+            if exclude_peers is not None and matches_by_type:
+                raw_filter.exclude_peers = without(exclude_peers) + peers
+
+        await client.invoke(
+            functions.messages.UpdateDialogFilter(id=folder_id, filter=raw_filter)
+        )
+
+    def _with_dialog_state(self, chat: ChatInfo, dialog: Any) -> ChatInfo:
+        """Copy mute, unread and last message date of a dialog into ChatInfo."""
+        notify_settings = getattr(getattr(dialog, "raw", None), "notify_settings", None)
+        mute_until = getattr(notify_settings, "mute_until", None) or 0
+        return chat.model_copy(
+            update={
+                "is_muted": mute_until > datetime.now().timestamp(),
+                "unread_count": getattr(dialog, "unread_messages_count", None),
+                "last_message_date": getattr(
+                    getattr(dialog, "top_message", None), "date", None
+                ),
+            }
+        )
+
+    def _convert_raw_user_to_info(self, user: Any) -> UserInfo:
+        """Convert a raw Telegram User to UserInfo with contact flags."""
+        return UserInfo(
+            id=user.id,
+            username=getattr(user, "username", None),
+            first_name=getattr(user, "first_name", None),
+            last_name=getattr(user, "last_name", None),
+            phone=getattr(user, "phone", None),
+            is_self=bool(getattr(user, "is_self", False)),
+            is_contact=bool(getattr(user, "contact", False)),
+            is_mutual_contact=bool(getattr(user, "mutual_contact", False)),
+            is_bot=bool(getattr(user, "bot", False)),
+        )
+
     async def get_chat_messages(
         self,
         chat_id: Union[int, str],
         limit: int = 100,
         offset_date: Optional[datetime] = None,
         stop_before_id: Optional[int] = None,
+        max_id: Optional[int] = None,
     ) -> List[MessageInfo]:
         """Get recent chat messages.
 
         History is iterated from newest to oldest; when `stop_before_id` is set,
         iteration stops at the first message with id <= stop_before_id, so only
         the delta above already-known messages is fetched from Telegram.
+        `max_id` starts the iteration at that id (inclusive) for paging.
         """
         if not self._client or not self._is_connected:
             raise RuntimeError("Client not connected")
@@ -266,6 +477,8 @@ class TelegramClient:
         kwargs: dict[str, Any] = {"chat_id": chat_id, "limit": limit}
         if offset_date is not None:
             kwargs["offset_date"] = offset_date
+        if max_id is not None:
+            kwargs["max_id"] = max_id
 
         messages: List[MessageInfo] = []
         async for message in client.get_chat_history(**kwargs):
@@ -338,8 +551,16 @@ class TelegramClient:
         query: str,
         chat_id: Optional[Union[int, str]] = None,
         limit: int = 100,
+        offset_id: int = 0,
+        min_date: Optional[datetime] = None,
+        max_date: Optional[datetime] = None,
+        from_user_id: Optional[int] = None,
     ) -> List[MessageInfo]:
-        """Search messages globally or inside a selected chat."""
+        """Search messages globally or inside a selected chat.
+
+        `offset_id`, the date bounds and `from_user_id` apply to the in-chat
+        search only; `offset_id` returns messages older than that id.
+        """
         if not self._client or not self._is_connected:
             raise RuntimeError("Client not connected")
 
@@ -356,10 +577,69 @@ class TelegramClient:
             )
 
         async for message in client.search_messages(
-            chat_id=chat_id, query=query, limit=limit
+            chat_id=chat_id,
+            query=query,
+            limit=limit,
+            offset_id=offset_id,
+            min_date=min_date,
+            max_date=max_date,
+            from_user=from_user_id,
         ):
             messages.append(self._convert_message_to_info(message))
         return messages
+
+    async def search_global_messages(
+        self,
+        query: str,
+        limit: int = 100,
+        min_date: Optional[datetime] = None,
+        max_date: Optional[datetime] = None,
+        offset_date: Optional[datetime] = None,
+        offset_chat_id: Optional[int] = None,
+        offset_id: int = 0,
+    ) -> List[MessageInfo]:
+        """One page (up to 100) of server-side search across all chats, newest first.
+
+        The next page starts after the date, chat and id of the last message
+        of the previous page, passed as the offsets.
+        """
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        offset_peer: Any = raw_types.InputPeerEmpty()
+        if offset_chat_id is not None:
+            offset_peer = await client.resolve_peer(offset_chat_id)
+        result = await client.invoke(
+            functions.messages.SearchGlobal(
+                q=query,
+                filter=raw_types.InputMessagesFilterEmpty(),
+                min_date=int(min_date.timestamp()) if min_date else 0,
+                max_date=int(max_date.timestamp()) if max_date else 0,
+                offset_rate=int(offset_date.timestamp()) if offset_date else 0,
+                offset_peer=offset_peer,
+                offset_id=offset_id,
+                limit=min(limit, 100),
+            ),
+            sleep_threshold=60,
+        )
+        messages = await pyrogram_utils.parse_messages(client, result, replies=0)
+        return [self._convert_message_to_info(message) for message in messages]
+
+    async def delete_messages(
+        self,
+        chat_id: Union[int, str],
+        message_ids: List[int],
+        revoke: bool = True,
+    ) -> int:
+        """Delete messages of one chat; revoke deletes them for everyone where allowed."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        return await client.delete_messages(
+            chat_id=chat_id, message_ids=message_ids, revoke=revoke
+        )
 
     async def delete_and_leave_chat(self, chat_id: Union[int, str]) -> None:
         """Leave a chat and delete it from dialogs/history where possible.
@@ -630,4 +910,5 @@ class TelegramClient:
         self, exc_type: object, exc_val: object, exc_tb: object
     ) -> None:
         """Async context manager exit."""
-        await self.disconnect()
+        if self._owns_client:
+            await self.disconnect()

@@ -1,7 +1,7 @@
 """Chat cache, sync and search service."""
 
 import asyncio
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 from pydantic import BaseModel
 from pyrogram.errors import FloodWait
@@ -379,6 +379,70 @@ class ChatManager:
                 [chat for chat in chats if chat.id not in successful_ids]
             )
         return results
+
+    async def update_cached_chats(
+        self, chat_ids: Iterable[int], updates: Dict[str, Any]
+    ) -> None:
+        """Apply field updates to cached chats after a change made in Telegram."""
+        ids = set(chat_ids)
+        chats = await self.storage.load_chats()
+        await self.storage.save_chats(
+            [
+                chat.model_copy(update=updates) if chat.id in ids else chat
+                for chat in chats
+            ]
+        )
+
+    async def remove_cached_chats(self, chat_ids: Iterable[int]) -> None:
+        """Drop chats from cache after they were left or deleted in Telegram."""
+        ids = set(chat_ids)
+        chats = await self.storage.load_chats()
+        await self.storage.save_chats([chat for chat in chats if chat.id not in ids])
+
+    async def update_cached_folder_membership(
+        self, folder_id: int, chat_ids: Iterable[int], included: bool
+    ) -> None:
+        """Mirror adding chats to / removing them from a folder in the cache.
+
+        Follows TelegramClient.add_chats_to_folder / remove_chats_from_folder.
+        """
+        ids = list(chat_ids)
+        folders = [
+            self._with_folder_membership(folder, ids, included)
+            if folder.id == folder_id
+            else folder
+            for folder in await self.storage.load_folders()
+        ]
+        await self.storage.save_folders(folders)
+        chats = await self.storage.load_chats()
+        await self.storage.save_chats(self._annotate_chats_with_folders(chats, folders))
+
+    def _with_folder_membership(
+        self, folder: FolderInfo, chat_ids: List[int], included: bool
+    ) -> FolderInfo:
+        """Return folder with chats explicitly included or removed."""
+        id_set = set(chat_ids)
+        if included:
+            explicit = folder.explicit_chat_ids + [
+                chat_id
+                for chat_id in chat_ids
+                if chat_id not in folder.explicit_chat_ids
+            ]
+            excluded = [i for i in folder.excluded_chat_ids if i not in id_set]
+        else:
+            explicit = [i for i in folder.explicit_chat_ids if i not in id_set]
+            excluded = folder.excluded_chat_ids
+            if (
+                folder.include_contacts
+                or folder.include_non_contacts
+                or folder.include_groups
+                or folder.include_channels
+                or folder.include_bots
+            ):
+                excluded = [i for i in excluded if i not in id_set] + chat_ids
+        return folder.model_copy(
+            update={"explicit_chat_ids": explicit, "excluded_chat_ids": excluded}
+        )
 
     def _report_progress(
         self, progress_callback: Optional[Callable[[str], None]], message: str

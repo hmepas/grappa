@@ -77,6 +77,11 @@ class FakeClient:
         self.calls.append({"method": "send_file", **kwargs})
         return make_message(101, text=kwargs.get("caption"))
 
+    async def delete_messages(self, **kwargs: Any) -> int:
+        """Record a delete_messages call."""
+        self.calls.append({"method": "delete_messages", **kwargs})
+        return len(kwargs["message_ids"])
+
 
 @pytest.fixture
 def storage(tmp_path: Path) -> CacheStorage:
@@ -263,3 +268,39 @@ class TestSaveMessagesMerge:
 
         cached = await storage.load_messages(CHAT_ID)
         assert cached[0].downloaded_media_path == media_path
+
+
+class TestDeleteMessages:
+    """Tests for message deletion."""
+
+    @pytest.mark.asyncio
+    async def test_delete_calls_telegram_and_drops_from_cache(
+        self, storage: CacheStorage, tmp_path: Path
+    ) -> None:
+        """Deleted messages disappear from Telegram and from the chat cache."""
+        await storage.save_messages(CHAT_ID, [make_message(i) for i in (1, 2, 3)])
+        client = FakeClient([])
+        manager = make_manager(storage, client, tmp_path)
+
+        await manager.delete_messages(CHAT_ID, [1, 3], revoke=False)
+
+        assert client.calls == [
+            {
+                "method": "delete_messages",
+                "chat_id": CHAT_ID,
+                "message_ids": [1, 3],
+                "revoke": False,
+            }
+        ]
+        assert [m.id for m in await storage.load_messages(CHAT_ID)] == [2]
+
+    @pytest.mark.asyncio
+    async def test_delete_in_uncached_chat_creates_no_cache(
+        self, storage: CacheStorage, tmp_path: Path
+    ) -> None:
+        """Deleting in a chat without a local copy does not create one."""
+        manager = make_manager(storage, FakeClient([]), tmp_path)
+
+        await manager.delete_messages(CHAT_ID, [1])
+
+        assert not storage.messages_file(CHAT_ID).exists()
