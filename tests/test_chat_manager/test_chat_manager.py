@@ -275,3 +275,15 @@ class TestCacheUpdates:
 
         assert (await storage.load_folders())[1].excluded_chat_ids == [-2]
         assert (await self.chats(storage))[-2].folder_ids == []
+
+    @pytest.mark.asyncio
+    async def test_folder_membership_records_repeated_ids_once(
+        self, manager: ChatManager, storage: CacheStorage
+    ) -> None:
+        """A chat passed twice is added to the explicit or excluded list once."""
+        await manager.update_cached_folder_membership(2, [-2, -2], included=True)
+        await manager.update_cached_folder_membership(5, [3, 3], included=False)
+
+        folders = await storage.load_folders()
+        assert folders[0].explicit_chat_ids == [1, -2]
+        assert folders[1].excluded_chat_ids == [3]

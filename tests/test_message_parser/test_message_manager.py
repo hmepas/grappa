@@ -304,3 +304,40 @@ class TestDeleteMessages:
         await manager.delete_messages(CHAT_ID, [1])
 
         assert not storage.messages_file(CHAT_ID).exists()
+
+    @pytest.mark.asyncio
+    async def test_delete_keeps_unreadable_cache_file(
+        self, storage: CacheStorage, tmp_path: Path
+    ) -> None:
+        """A cache file that cannot be parsed is not overwritten."""
+        storage.messages_file(CHAT_ID).write_text("{broken", encoding="utf-8")
+        manager = make_manager(storage, FakeClient([]), tmp_path)
+
+        await manager.delete_messages(CHAT_ID, [1])
+
+        assert storage.messages_file(CHAT_ID).read_text(encoding="utf-8") == "{broken"
+
+
+class TestInjectedSettings:
+    """Tests for settings injection."""
+
+    def test_injected_settings_drive_default_dependencies(self, tmp_path: Path) -> None:
+        """Default storage and created clients use injected, not global, settings."""
+        settings = Mock()
+        settings.app.data_dir = tmp_path / "data"
+        with patch("grappa.storage.cache_storage.get_settings") as storage_global:
+            with patch("grappa.client.telegram_client.get_settings") as client_global:
+                manager = MessageManager(settings=settings)
+                chat_manager = ChatManager(settings=settings)
+                clients = [
+                    manager._client_context(),
+                    manager.chat_manager._client_context(),
+                    chat_manager._client_context(),
+                ]
+
+        assert manager.storage.data_dir == tmp_path / "data"
+        assert manager.chat_manager.storage is manager.storage
+        assert chat_manager.storage.data_dir == tmp_path / "data"
+        assert all(client.settings is settings for client in clients)
+        storage_global.assert_not_called()
+        client_global.assert_not_called()

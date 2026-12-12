@@ -24,10 +24,15 @@ class MessageManager:
         settings: Optional[Settings] = None,
     ) -> None:
         """Initialize manager with optional dependencies."""
-        self.storage = storage or CacheStorage()
-        self.chat_manager = chat_manager or ChatManager(storage=self.storage)
+        self.storage = storage or CacheStorage(
+            settings.app.data_dir if settings else None
+        )
+        self.chat_manager = chat_manager or ChatManager(
+            storage=self.storage, settings=settings
+        )
         self.client = client
         self.settings = settings or get_settings()
+        self._injected_settings = settings
 
     async def download_chat(
         self,
@@ -237,7 +242,7 @@ class MessageManager:
         return value
 
     def _client_context(self) -> TelegramClient:
-        return self.client or TelegramClient()
+        return self.client or TelegramClient(self._injected_settings)
 
 
 def parse_cli_date(

@@ -130,7 +130,10 @@ class CacheStorage:
         if not self.messages_file(chat_id).exists():
             return
         removed = set(message_ids)
-        kept = [m for m in await self.load_messages(chat_id) if m.id not in removed]
+        existing = await self.load_messages(chat_id)
+        kept = [m for m in existing if m.id not in removed]
+        if len(kept) == len(existing):
+            return
         payload = [message.model_dump(mode="json") for message in kept]
         self._write_json(self.messages_file(chat_id), payload)
 

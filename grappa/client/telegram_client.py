@@ -36,7 +36,12 @@ class TelegramClient:
     def __init__(
         self, settings: Optional[Settings] = None, client: Optional[Client] = None
     ) -> None:
-        """Initialize the client; an injected started client is owned by the caller."""
+        """Initialize the client, optionally over an injected started client.
+
+        With an injected client, connect() never starts it or runs interactive
+        auth, and leaving an ``async with`` block does not stop it; an explicit
+        disconnect() does stop it.
+        """
         self.settings = settings or get_settings()
         self._client: Optional[Client] = client
         self._owns_client = client is None
@@ -77,7 +82,7 @@ class TelegramClient:
             await self._handle_session_error()
 
     async def disconnect(self) -> None:
-        """Disconnect from Telegram."""
+        """Disconnect from Telegram, stopping an injected client too."""
         if self._client and self._is_connected:
             await self._client.stop()
             self._is_connected = False
@@ -398,19 +403,26 @@ class TelegramClient:
         if raw_filter is None:
             raise ValueError(f"Folder {folder_id} not found")
 
-        peers = [await client.resolve_peer(chat_id) for chat_id in chat_ids]
-        ids = {self._input_peer_to_chat_id(peer) for peer in peers}
+        def key(peer: Any) -> Optional[int]:
+            if isinstance(peer, raw_types.InputPeerSelf):
+                return self._me_id
+            return self._input_peer_to_chat_id(peer)
+
+        unique: dict[Optional[int], Any] = {}
+        for chat_id in chat_ids:
+            peer = await client.resolve_peer(chat_id)
+            unique.setdefault(key(peer), peer)
+        peers = list(unique.values())
+        ids = set(unique)
 
         def without(existing: List[Any]) -> List[Any]:
-            return [p for p in existing if self._input_peer_to_chat_id(p) not in ids]
+            return [p for p in existing if key(p) not in ids]
 
         exclude_peers = getattr(raw_filter, "exclude_peers", None)
         if include:
             present = raw_filter.pinned_peers + raw_filter.include_peers
-            present_ids = {self._input_peer_to_chat_id(peer) for peer in present}
-            raw_filter.include_peers += [
-                p for p in peers if self._input_peer_to_chat_id(p) not in present_ids
-            ]
+            present_ids = {key(peer) for peer in present}
+            raw_filter.include_peers += [p for p in peers if key(p) not in present_ids]
             if exclude_peers is not None:
                 raw_filter.exclude_peers = without(exclude_peers)
         else:

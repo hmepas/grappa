@@ -442,6 +442,22 @@ class TestTelegramClient:
         mock_pyrogram_client.stop.assert_not_called()
         assert client._me_id == 42
 
+    @pytest.mark.asyncio
+    async def test_explicit_disconnect_stops_injected_client(
+        self, mock_settings, mock_pyrogram_client
+    ):
+        """An explicit disconnect() stops an injected client."""
+        mock_pyrogram_client.get_me.return_value = SimpleNamespace(
+            id=42, username=None, first_name=None, last_name=None, phone_number=None
+        )
+        client = TelegramClient(settings=mock_settings, client=mock_pyrogram_client)
+
+        await client.connect()
+        await client.disconnect()
+
+        mock_pyrogram_client.start.assert_not_called()
+        mock_pyrogram_client.stop.assert_awaited_once()
+
 
 def make_folder_filter(**flags) -> raw_types.DialogFilter:
     """Build a raw folder with one pinned, one included and one excluded peer."""
@@ -580,6 +596,40 @@ class TestChatAndContactActions:
         sent = client._client.invoke.await_args_list[1].args[0].filter
         assert [p.user_id for p in sent.include_peers] == []
         assert [p.user_id for p in sent.exclude_peers] == [3, 2, 4]
+
+    @pytest.mark.asyncio
+    async def test_folder_edit_dedupes_and_matches_saved_messages(self, client):
+        """Repeated chats are sent once; "me" and the own id are the same chat."""
+        client._me_id = 7
+        client._client.resolve_peer.side_effect = lambda chat_id: (
+            raw_types.InputPeerSelf()
+            if chat_id == "me"
+            else raw_types.InputPeerUser(user_id=chat_id, access_hash=chat_id * 11)
+        )
+        folder = make_folder_filter()
+        client._client.invoke.side_effect = [
+            raw_types.messages.DialogFilters(filters=[folder]),
+            True,
+            raw_types.messages.DialogFilters(filters=[folder]),
+            True,
+        ]
+
+        await client.add_chats_to_folder(5, ["me", 4, 4, 7])
+
+        sent = client._client.invoke.await_args_list[1].args[0].filter
+        assert sent.include_peers == [
+            raw_types.InputPeerUser(user_id=2, access_hash=22),
+            raw_types.InputPeerSelf(),
+            raw_types.InputPeerUser(user_id=4, access_hash=44),
+        ]
+
+        await client.remove_chats_from_folder(5, [7])
+
+        sent = client._client.invoke.await_args_list[3].args[0].filter
+        assert sent.include_peers == [
+            raw_types.InputPeerUser(user_id=2, access_hash=22),
+            raw_types.InputPeerUser(user_id=4, access_hash=44),
+        ]
 
     @pytest.mark.asyncio
     async def test_unknown_folder_is_rejected(self, client):

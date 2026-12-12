@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from pyrogram.errors import FloodWait
 
 from grappa.client import TelegramClient
+from grappa.config.settings import Settings
 from grappa.data.models import ChatInfo, FolderInfo
 from grappa.storage.cache_storage import CacheStorage
 
@@ -41,10 +42,14 @@ class ChatManager:
         self,
         storage: Optional[CacheStorage] = None,
         client: Optional[TelegramClient] = None,
+        settings: Optional[Settings] = None,
     ) -> None:
-        """Initialize manager with optional storage and Telegram client."""
-        self.storage = storage or CacheStorage()
+        """Initialize manager with optional storage, Telegram client and settings."""
+        self.storage = storage or CacheStorage(
+            settings.app.data_dir if settings else None
+        )
         self.client = client
+        self.settings = settings
 
     async def list_chats(
         self, limit: int = 50, cached: bool = True, force_refresh: bool = False
@@ -406,7 +411,7 @@ class ChatManager:
 
         Follows TelegramClient.add_chats_to_folder / remove_chats_from_folder.
         """
-        ids = list(chat_ids)
+        ids = list(dict.fromkeys(chat_ids))
         folders = [
             self._with_folder_membership(folder, ids, included)
             if folder.id == folder_id
@@ -539,4 +544,4 @@ class ChatManager:
         return raw
 
     def _client_context(self) -> TelegramClient:
-        return self.client or TelegramClient()
+        return self.client or TelegramClient(self.settings)
