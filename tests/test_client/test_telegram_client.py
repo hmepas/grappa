@@ -236,6 +236,37 @@ class TestTelegramClient:
         }
 
     @pytest.mark.asyncio
+    async def test_search_in_topic_and_list_topics(self, client):
+        """A topic id scopes in-chat search; topics are listed with their titles."""
+        seen: dict = {}
+
+        def search_messages(**kwargs):
+            seen.update(kwargs)
+
+            async def generator():
+                yield make_raw_message(4)
+
+            return generator()
+
+        def get_forum_topics(chat_id):
+            async def generator():
+                yield SimpleNamespace(id=1, title="General")
+                yield SimpleNamespace(id=55, title="Releases")
+
+            return generator()
+
+        client._client = MagicMock()
+        client._client.search_messages = search_messages
+        client._client.get_forum_topics = get_forum_topics
+        client._is_connected = True
+
+        await client.search_messages("", chat_id=-100123, limit=5, topic_id=55)
+        topics = await client.get_forum_topics(-100123)
+
+        assert seen["message_thread_id"] == 55 and seen["query"] == ""
+        assert [(t.id, t.title) for t in topics] == [(1, "General"), (55, "Releases")]
+
+    @pytest.mark.asyncio
     async def test_search_global_messages_builds_offsets(self, client):
         """Global search sends one SearchGlobal page with the given offsets."""
         offset_peer = SimpleNamespace(channel_id=123)
@@ -534,6 +565,17 @@ class TestTelegramClient:
         assert deleted.from_user_id == 3
         assert deleted.from_user_name == "Deleted Account"
         assert deleted.author_display_name == "Deleted Account"
+
+    def test_convert_message_topic(self, client):
+        """Forum messages carry their topic; others have none."""
+        base = dict(chat=SimpleNamespace(id=-100123), date=datetime(2026, 7, 1, tzinfo=timezone.utc))
+        in_topic = client._convert_message_to_info(
+            SimpleNamespace(id=15, topic=SimpleNamespace(id=55, title="Releases"), **base)
+        )
+        plain = client._convert_message_to_info(SimpleNamespace(id=16, **base))
+
+        assert (in_topic.topic_id, in_topic.topic_title) == (55, "Releases")
+        assert (plain.topic_id, plain.topic_title) == (None, None)
 
     def test_convert_message_with_sender_chat_and_signature(self, client):
         """Channel posts and anonymous admins populate sender_chat fields."""

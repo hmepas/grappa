@@ -77,6 +77,26 @@ class ChatInfo(BaseModel):
         default=None, description="Date of the last message in the dialog"
     )
 
+    stripped_thumb: Optional[bytes] = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description="Transient compact Telegram photo preview; not an expanded image",
+    )
+
+    small_file_id: Optional[str] = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description="Transient download identifier for the small (160x160) chat photo",
+    )
+    small_photo_unique_id: Optional[str] = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description="Transient small chat photo identity; not usable for downloading",
+    )
+
     @property
     def display_name(self) -> str:
         """Get display name for the chat."""
@@ -156,6 +176,13 @@ class PollInfo(BaseModel):
     close_date: Optional[datetime] = None
 
 
+class ForumTopicInfo(BaseModel):
+    """A topic of a forum supergroup."""
+
+    id: int = Field(description="Topic ID; 1 is the General topic")
+    title: Optional[str] = Field(default=None, description="Topic title")
+
+
 class MessageInfo(BaseModel):
     """Information about a Telegram message."""
 
@@ -201,6 +228,10 @@ class MessageInfo(BaseModel):
     poll: Optional[PollInfo] = Field(
         default=None, description="Poll contents and results"
     )
+    topic_id: Optional[int] = Field(
+        default=None, description="Forum topic ID; 1 is the General topic"
+    )
+    topic_title: Optional[str] = Field(default=None, description="Forum topic title")
 
     @property
     def author_display_name(self) -> Optional[str]:

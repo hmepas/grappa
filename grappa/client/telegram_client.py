@@ -2,6 +2,7 @@
 
 import logging
 import os
+import struct
 from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Optional, Union, cast
@@ -10,6 +11,7 @@ from pyrogram import Client
 from pyrogram import utils as pyrogram_utils
 from pyrogram.enums import ParseMode
 from pyrogram.errors import AuthKeyUnregistered, SessionExpired, SessionRevoked
+from pyrogram.file_id import FileId, FileType, ThumbnailSource
 from pyrogram.raw import functions
 from pyrogram.raw import types as raw_types
 from pyrogram.types import Chat
@@ -20,6 +22,7 @@ from grappa.config.settings import Settings
 from grappa.data.models import (
     ChatInfo,
     FolderInfo,
+    ForumTopicInfo,
     MessageInfo,
     PollInfo,
     PollOptionInfo,
@@ -580,11 +583,13 @@ class TelegramClient:
         min_date: Optional[datetime] = None,
         max_date: Optional[datetime] = None,
         from_user_id: Optional[int] = None,
+        topic_id: Optional[int] = None,
     ) -> List[MessageInfo]:
         """Search messages globally or inside a selected chat.
 
-        `offset_id`, the date bounds and `from_user_id` apply to the in-chat
-        search only; `offset_id` returns messages older than that id.
+        `offset_id`, the date bounds, `from_user_id` and `topic_id` apply to the
+        in-chat search only; `offset_id` returns messages older than that id.
+        An empty query with `topic_id` lists the topic's history.
         """
         if not self._client or not self._is_connected:
             raise RuntimeError("Client not connected")
@@ -601,6 +606,9 @@ class TelegramClient:
                 "Global Telegram search is not supported by this Pyrogram version"
             )
 
+        kwargs: dict[str, Any] = {}
+        if topic_id is not None:
+            kwargs["message_thread_id"] = topic_id
         async for message in client.search_messages(
             chat_id=chat_id,
             query=query,
@@ -609,9 +617,21 @@ class TelegramClient:
             min_date=min_date,
             max_date=max_date,
             from_user=from_user_id,
+            **kwargs,
         ):
             messages.append(self._convert_message_to_info(message))
         return messages
+
+    async def get_forum_topics(self, chat_id: Union[int, str]) -> List[ForumTopicInfo]:
+        """List the topics of a forum supergroup."""
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+
+        client = cast(Any, self._client)
+        return [
+            ForumTopicInfo(id=topic.id, title=_opt_str(topic, "title"))
+            async for topic in client.get_forum_topics(chat_id)
+        ]
 
     async def search_global_messages(
         self,
@@ -728,6 +748,41 @@ class TelegramClient:
         )
         return self._convert_message_to_info(message)
 
+    async def download_chat_avatar(self, small_file_id: str) -> Optional[bytes]:
+        """Download a dialog's small chat photo entirely in memory, on demand.
+
+        Pass ChatInfo.small_file_id, never a ChatPhoto or its big_file_id.
+        The identifier is only valid while that photo remains current; no chat
+        lookup or full-size fallback is attempted. Kurigram download/session
+        errors propagate (its downloader may automatically sleep on FloodWait).
+        """
+        if not self._client or not self._is_connected:
+            raise RuntimeError("Client not connected")
+        if not isinstance(small_file_id, str) or not small_file_id:
+            return None
+        # A big photo ID is also a valid string. Check its encoded size before any I/O.
+        try:
+            photo = FileId.decode(small_file_id)
+        except (ValueError, IndexError, struct.error):
+            return None
+        if (
+            photo is None
+            or photo.file_type != FileType.CHAT_PHOTO
+            or photo.thumbnail_source != ThumbnailSource.CHAT_PHOTO_SMALL
+        ):
+            return None
+
+        client = cast(Any, self._client)
+        result = await client.download_media(small_file_id, in_memory=True)
+        if result is None:
+            return None
+        try:
+            # Kurigram leaves the in-memory stream positioned at EOF.
+            result.seek(0)
+            return result.read()
+        finally:
+            result.close()
+
     async def download_message_media(
         self, message: MessageInfo, output_dir: Path
     ) -> Optional[Path]:
@@ -779,6 +834,11 @@ class TelegramClient:
             title = " ".join(part for part in name_parts if part) or None
         if self._me_id is not None and chat_obj.id == self._me_id:
             title = "Saved Messages"
+        # Kurigram keeps the compact preview on the raw peer, not ChatPhoto.
+        raw_photo = getattr(getattr(chat_obj, "raw", None), "photo", None)
+        stripped_thumb = getattr(raw_photo, "stripped_thumb", None)
+        # Read only the high-level dialog photo; no lookup/download during sync.
+        photo = getattr(chat_obj, "photo", None)
         return ChatInfo(
             id=chat_obj.id,
             title=title,
@@ -787,6 +847,11 @@ class TelegramClient:
             if chat_type is not None and hasattr(chat_type, "value")
             else "unknown",
             members_count=getattr(chat_obj, "members_count", None),
+            small_file_id=_opt_str(photo, "small_file_id"),
+            small_photo_unique_id=_opt_str(photo, "small_photo_unique_id"),
+            stripped_thumb=stripped_thumb
+            if isinstance(stripped_thumb, bytes) and stripped_thumb
+            else None,
         )
 
     async def _enrich_chat_status_if_needed(self, chat: ChatInfo) -> ChatInfo:
@@ -897,6 +962,7 @@ class TelegramClient:
         reply_to = getattr(message, "reply_to_message", None)
         media_obj = getattr(message, media_type, None) if media_type else None
         poll = getattr(message, "poll", None)
+        topic = getattr(message, "topic", None)
 
         return MessageInfo(
             id=getattr(message, "id"),
@@ -915,6 +981,8 @@ class TelegramClient:
             media_file_id=getattr(media_obj, "file_id", None),
             media_file_name=getattr(media_obj, "file_name", None),
             poll=self._convert_poll_to_info(poll) if poll is not None else None,
+            topic_id=_opt_int(topic, "id"),
+            topic_title=_opt_str(topic, "title"),
         )
 
     def _convert_poll_to_info(self, poll: Any) -> PollInfo:
