@@ -1052,6 +1052,29 @@ def _chat_tsv_row(chat: ChatInfo) -> str:
     return "\t".join(field.replace("\t", " ").replace("\n", " ") for field in fields)
 
 
+def _format_message_author(message: MessageInfo) -> Optional[str]:
+    """Format message author with name, @username, or fallback ID."""
+    if message.from_user_name:
+        if message.from_user_username:
+            return f"{message.from_user_name} (@{message.from_user_username})"
+        return message.from_user_name
+    if message.from_user_username:
+        return f"@{message.from_user_username}"
+    if message.sender_chat_title:
+        if message.sender_chat_username:
+            return f"{message.sender_chat_title} (@{message.sender_chat_username})"
+        return message.sender_chat_title
+    if message.sender_chat_username:
+        return f"@{message.sender_chat_username}"
+    if message.author_signature:
+        return message.author_signature
+    if message.from_user_id is not None:
+        return str(message.from_user_id)
+    if message.sender_chat_id is not None:
+        return str(message.sender_chat_id)
+    return None
+
+
 def _print_messages(messages_result: Iterable[MessageInfo], title: str) -> None:
     messages_list_result = list(messages_result)
     if not messages_list_result:
@@ -1062,6 +1085,7 @@ def _print_messages(messages_result: Iterable[MessageInfo], title: str) -> None:
     table.add_column("Chat", style="cyan")
     table.add_column("ID", style="cyan")
     table.add_column("Date", style="green")
+    table.add_column("Author", style="blue")
     table.add_column("Media", style="magenta")
     table.add_column("Text", style="white")
 
@@ -1072,12 +1096,22 @@ def _print_messages(messages_result: Iterable[MessageInfo], title: str) -> None:
         text = text.replace("\n", " ")
         if len(text) > 120:
             text = text[:117] + "..."
+        author = (
+            message.author_display_name
+            or (str(message.from_user_id) if message.from_user_id is not None else None)
+            or (
+                str(message.sender_chat_id)
+                if message.sender_chat_id is not None
+                else "—"
+            )
+        )
         table.add_row(
             str(message.chat_id),
             str(message.id),
             message.date.isoformat(sep=" ", timespec="seconds"),
+            Text(author),
             message.media_type or "—",
-            text,
+            Text(text),
         )
     console.print(table)
 
@@ -1090,8 +1124,9 @@ def _print_messages_text(messages_result: Iterable[MessageInfo]) -> None:
         header = (
             f"[{message.date.isoformat(sep=' ', timespec='seconds')}] #{message.id}"
         )
-        if message.from_user_id is not None:
-            header += f" from={message.from_user_id}"
+        author = _format_message_author(message)
+        if author is not None:
+            header += f" from={author}"
         if message.reply_to_message_id is not None:
             header += f" reply_to={message.reply_to_message_id}"
         click.echo(header)

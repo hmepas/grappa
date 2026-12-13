@@ -10,6 +10,7 @@ from pyrogram.raw import types as raw_types
 
 from grappa.client.telegram_client import TelegramClient
 from grappa.data.models import MessageInfo, UserInfo
+from grappa.main import _print_messages, _print_messages_text
 
 
 def make_dialogs_page(user_ids: list[int]) -> SimpleNamespace:
@@ -457,6 +458,209 @@ class TestTelegramClient:
 
         mock_pyrogram_client.start.assert_not_called()
         mock_pyrogram_client.stop.assert_awaited_once()
+
+    def test_convert_message_with_full_from_user(self, client):
+        """Extract full name and username from message.from_user."""
+        raw = SimpleNamespace(
+            id=10,
+            chat=SimpleNamespace(id=-100123),
+            from_user=SimpleNamespace(
+                id=777,
+                first_name="Anna",
+                last_name="Petrova",
+                username="anna_p",
+                is_deleted=False,
+            ),
+            sender_chat=None,
+            media=None,
+            text="hello",
+            caption=None,
+            reply_to_message=None,
+            date=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        )
+
+        info = client._convert_message_to_info(raw)
+
+        assert info.from_user_id == 777
+        assert info.from_user_name == "Anna Petrova"
+        assert info.from_user_username == "anna_p"
+        assert info.sender_chat_id is None
+        assert info.author_display_name == "Anna Petrova"
+
+    def test_convert_message_from_user_variants_and_deleted(self, client):
+        """Handle first_name-only, username-only, and deleted accounts."""
+        first_only = client._convert_message_to_info(
+            SimpleNamespace(
+                id=11,
+                chat=SimpleNamespace(id=-100123),
+                from_user=SimpleNamespace(
+                    id=1, first_name="Vasya", last_name=None, username=None
+                ),
+                date=datetime(2026, 7, 1, tzinfo=timezone.utc),
+            )
+        )
+        assert first_only.from_user_name == "Vasya"
+        assert first_only.from_user_username is None
+        assert first_only.author_display_name == "Vasya"
+
+        username_only = client._convert_message_to_info(
+            SimpleNamespace(
+                id=12,
+                chat=SimpleNamespace(id=-100123),
+                from_user=SimpleNamespace(
+                    id=2, first_name=None, last_name=None, username="ghost"
+                ),
+                date=datetime(2026, 7, 1, tzinfo=timezone.utc),
+            )
+        )
+        assert username_only.from_user_name is None
+        assert username_only.from_user_username == "ghost"
+        assert username_only.author_display_name == "@ghost"
+
+        deleted = client._convert_message_to_info(
+            SimpleNamespace(
+                id=13,
+                chat=SimpleNamespace(id=-100123),
+                from_user=SimpleNamespace(
+                    id=3,
+                    first_name=None,
+                    last_name=None,
+                    username=None,
+                    is_deleted=True,
+                ),
+                date=datetime(2026, 7, 1, tzinfo=timezone.utc),
+            )
+        )
+        assert deleted.from_user_id == 3
+        assert deleted.from_user_name == "Deleted Account"
+        assert deleted.author_display_name == "Deleted Account"
+
+    def test_convert_message_with_sender_chat_and_signature(self, client):
+        """Channel posts and anonymous admins populate sender_chat fields."""
+        raw = SimpleNamespace(
+            id=14,
+            chat=SimpleNamespace(id=-100999),
+            from_user=None,
+            sender_chat=SimpleNamespace(
+                id=-100999, title="Tech News", username="technews"
+            ),
+            author_signature="Editor",
+            outgoing=True,
+            date=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        )
+        client._me = UserInfo(id=42, first_name="Me", username="me", is_self=True)
+
+        info = client._convert_message_to_info(raw)
+
+        assert info.from_user_id is None
+        assert info.from_user_name is None
+        assert info.sender_chat_id == -100999
+        assert info.sender_chat_title == "Tech News"
+        assert info.sender_chat_username == "technews"
+        assert info.author_signature == "Editor"
+        assert info.author_display_name == "Tech News"
+
+    def test_convert_outgoing_short_sent_message_uses_cached_me(self, client):
+        """Outgoing message without from_user/sender_chat falls back to cached _me."""
+        client._me = UserInfo(
+            id=42, first_name="Pavel", last_name="K", username="hmepas", is_self=True
+        )
+        raw = SimpleNamespace(
+            id=15,
+            chat=SimpleNamespace(id=555),
+            from_user=None,
+            sender_chat=None,
+            outgoing=True,
+            text="sent",
+            date=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        )
+
+        info = client._convert_message_to_info(raw)
+
+        assert info.from_user_id == 42
+        assert info.from_user_name == "Pavel K"
+        assert info.from_user_username == "hmepas"
+
+    @pytest.mark.asyncio
+    async def test_get_me_mutation_does_not_affect_cached_sender(
+        self, mock_settings, mock_pyrogram_client
+    ):
+        """Mutating the UserInfo returned by get_me() must not alter cached _me."""
+        mock_pyrogram_client.get_me.return_value = SimpleNamespace(
+            id=42, username="hmepas", first_name="Pavel", last_name="K", phone_number=None
+        )
+        client = TelegramClient(settings=mock_settings, client=mock_pyrogram_client)
+        await client.connect()
+
+        me = await client.get_me()
+        me.id = 999
+        me.first_name = "Tampered"
+        me.username = "evil"
+
+        raw = SimpleNamespace(
+            id=16,
+            chat=SimpleNamespace(id=555),
+            from_user=None,
+            sender_chat=None,
+            outgoing=True,
+            text="sent",
+            date=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        )
+        info = client._convert_message_to_info(raw)
+        assert info.from_user_id == 42
+        assert info.from_user_name == "Pavel K"
+        assert info.from_user_username == "hmepas"
+
+    def test_print_messages_text_shows_author_names(self, capsys):
+        """CLI plain-text and table output show author name, handle, signature, or ID."""
+        date = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
+        messages = [
+            MessageInfo(
+                id=1,
+                chat_id=-100123,
+                from_user_id=7,
+                from_user_name="Anna Petrova",
+                from_user_username="anna_p",
+                text="hello",
+                date=date,
+            ),
+            MessageInfo(
+                id=2,
+                chat_id=-100123,
+                sender_chat_id=-100999,
+                sender_chat_title="Tech News",
+                text="post",
+                date=date,
+            ),
+            MessageInfo(
+                id=3,
+                chat_id=-100123,
+                from_user_id=99,
+                text="legacy",
+                date=date,
+            ),
+            MessageInfo(
+                id=4,
+                chat_id=-100123,
+                author_signature="[/broken] Editor",
+                text="[/also] signed",
+                date=date,
+            ),
+        ]
+
+        _print_messages_text(messages)
+        text_out = capsys.readouterr().out
+        assert "from=Anna Petrova (@anna_p)" in text_out
+        assert "from=Tech News" in text_out
+        assert "from=99" in text_out
+        assert "from=[/broken] Editor" in text_out
+
+        _print_messages(messages, title="Test")
+        table_out = capsys.readouterr().out
+        assert "Anna Petrova" in table_out
+        assert "Tech News" in table_out
+        assert "[/broken] Editor" in table_out
+        assert "[/also] signed" in table_out
 
 
 def make_folder_filter(**flags) -> raw_types.DialogFilter:

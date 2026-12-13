@@ -30,6 +30,16 @@ from grappa.data.models import (
 logger = logging.getLogger(__name__)
 
 
+def _opt_str(obj: object, attr: str) -> Optional[str]:
+    value = getattr(obj, attr, None)
+    return value if isinstance(value, str) and value else None
+
+
+def _opt_int(obj: object, attr: str) -> Optional[int]:
+    value = getattr(obj, attr, None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 class TelegramClient:
     """Telegram client wrapper around Pyrogram."""
 
@@ -47,13 +57,14 @@ class TelegramClient:
         self._owns_client = client is None
         self._is_connected = False
         self._me_id: Optional[int] = None
+        self._me: Optional[UserInfo] = None
 
     async def connect(self) -> None:
         """Connect to Telegram and authenticate."""
         if not self._owns_client:
             self._is_connected = True
-            if self._me_id is None:
-                self._me_id = (await self.get_me()).id
+            if self._me is None:
+                await self.get_me()
             return
 
         if self._client is None:
@@ -74,7 +85,6 @@ class TelegramClient:
             await self._client.start()
             self._is_connected = True
             me = await self.get_me()
-            self._me_id = me.id
             print(f"✅ Connected as: {me}")
 
         except (AuthKeyUnregistered, SessionExpired, SessionRevoked) as e:
@@ -95,7 +105,7 @@ class TelegramClient:
 
         client = cast(Any, self._client)
         me = await client.get_me()
-        return UserInfo(
+        info = UserInfo(
             id=me.id,
             username=me.username,
             first_name=me.first_name,
@@ -103,6 +113,9 @@ class TelegramClient:
             phone=me.phone_number,
             is_self=True,
         )
+        self._me = info.model_copy()
+        self._me_id = info.id
+        return info
 
     async def get_dialogs(self, limit: int = 100) -> List[ChatInfo]:
         """Get list of user's dialogs (chats)."""
@@ -820,6 +833,62 @@ class TelegramClient:
         """Convert Pyrogram Message to our MessageInfo model."""
         chat = getattr(message, "chat", None)
         from_user = getattr(message, "from_user", None)
+        from_user_id = _opt_int(from_user, "id")
+        from_user_name: Optional[str] = None
+        from_user_username: Optional[str] = None
+        if from_user is not None:
+            name_parts = [
+                part
+                for part in (
+                    _opt_str(from_user, "first_name"),
+                    _opt_str(from_user, "last_name"),
+                )
+                if part
+            ]
+            from_user_name = " ".join(name_parts) or (
+                "Deleted Account"
+                if getattr(from_user, "is_deleted", False) is True
+                else None
+            )
+            from_user_username = _opt_str(from_user, "username")
+
+        sender_chat_id: Optional[int] = None
+        sender_chat_title: Optional[str] = None
+        sender_chat_username: Optional[str] = None
+        if from_user is None:
+            sender_chat = getattr(message, "sender_chat", None)
+            if sender_chat is not None:
+                sender_chat_id = _opt_int(sender_chat, "id")
+                sender_chat_title = _opt_str(sender_chat, "title")
+                sender_chat_username = _opt_str(sender_chat, "username")
+                if sender_chat_title is None:
+                    chat_name_parts = [
+                        part
+                        for part in (
+                            _opt_str(sender_chat, "first_name"),
+                            _opt_str(sender_chat, "last_name"),
+                        )
+                        if part
+                    ]
+                    sender_chat_title = " ".join(chat_name_parts) or None
+
+        if (
+            from_user is None
+            and sender_chat_id is None
+            and sender_chat_title is None
+            and sender_chat_username is None
+            and getattr(message, "outgoing", False) is True
+            and self._me is not None
+        ):
+            from_user_id = self._me.id
+            me_parts = [
+                part for part in (self._me.first_name, self._me.last_name) if part
+            ]
+            from_user_name = " ".join(me_parts) or None
+            from_user_username = self._me.username
+
+        author_signature = _opt_str(message, "author_signature")
+
         media = getattr(message, "media", None)
         media_type = (
             media.value if media is not None and hasattr(media, "value") else None
@@ -832,7 +901,13 @@ class TelegramClient:
         return MessageInfo(
             id=getattr(message, "id"),
             chat_id=getattr(chat, "id", 0),
-            from_user_id=getattr(from_user, "id", None),
+            from_user_id=from_user_id,
+            from_user_name=from_user_name,
+            from_user_username=from_user_username,
+            sender_chat_id=sender_chat_id,
+            sender_chat_title=sender_chat_title,
+            sender_chat_username=sender_chat_username,
+            author_signature=author_signature,
             text=text,
             date=getattr(message, "date"),
             reply_to_message_id=getattr(reply_to, "id", None),

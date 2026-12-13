@@ -162,6 +162,25 @@ class MessageInfo(BaseModel):
     id: int = Field(description="Message ID")
     chat_id: int = Field(description="Chat ID where message was sent")
     from_user_id: Optional[int] = Field(default=None, description="Sender user ID")
+    from_user_name: Optional[str] = Field(
+        default=None, description="Sender full display name"
+    )
+    from_user_username: Optional[str] = Field(
+        default=None, description="Sender username without @"
+    )
+    sender_chat_id: Optional[int] = Field(
+        default=None,
+        description="Sender chat/channel ID when sent on behalf of a chat",
+    )
+    sender_chat_title: Optional[str] = Field(
+        default=None, description="Sender chat/channel title"
+    )
+    sender_chat_username: Optional[str] = Field(
+        default=None, description="Sender chat/channel username without @"
+    )
+    author_signature: Optional[str] = Field(
+        default=None, description="Post author signature or custom admin title"
+    )
     text: Optional[str] = Field(default=None, description="Message text")
     date: datetime = Field(description="Message timestamp")
     reply_to_message_id: Optional[int] = Field(
@@ -182,6 +201,19 @@ class MessageInfo(BaseModel):
     poll: Optional[PollInfo] = Field(
         default=None, description="Poll contents and results"
     )
+
+    @property
+    def author_display_name(self) -> Optional[str]:
+        """Return the best human-readable author label, if known."""
+        if self.from_user_name:
+            return self.from_user_name
+        if self.from_user_username:
+            return f"@{self.from_user_username}"
+        if self.sender_chat_title:
+            return self.sender_chat_title
+        if self.sender_chat_username:
+            return f"@{self.sender_chat_username}"
+        return self.author_signature
 
     def get_message_link(self, chat_username: Optional[str] = None) -> Optional[str]:
         """Generate link to the message."""

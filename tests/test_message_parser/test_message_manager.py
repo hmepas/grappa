@@ -1,5 +1,6 @@
 """Tests for MessageManager sync and media caching."""
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
@@ -268,6 +269,44 @@ class TestSaveMessagesMerge:
 
         cached = await storage.load_messages(CHAT_ID)
         assert cached[0].downloaded_media_path == media_path
+
+    @pytest.mark.asyncio
+    async def test_legacy_json_loads_and_persists_author_fields(
+        self, storage: CacheStorage
+    ) -> None:
+        """Legacy message cache without author names loads cleanly and saves new fields."""
+        legacy = [
+            {
+                "id": 1,
+                "chat_id": CHAT_ID,
+                "from_user_id": 77,
+                "text": "legacy message",
+                "date": "2026-07-01T12:00:00+00:00",
+            }
+        ]
+        storage.messages_file(CHAT_ID).write_text(json.dumps(legacy), encoding="utf-8")
+
+        loaded = await storage.load_messages(CHAT_ID)
+        assert len(loaded) == 1
+        assert loaded[0].from_user_id == 77
+        assert loaded[0].from_user_name is None
+        assert loaded[0].from_user_username is None
+        assert loaded[0].sender_chat_id is None
+
+        fresh = make_message(
+            2,
+            from_user_id=88,
+            from_user_name="Boris Volkov",
+            from_user_username="boris_v",
+            author_signature="Admin",
+        )
+        await storage.save_messages(CHAT_ID, [fresh])
+
+        reloaded = await storage.load_messages(CHAT_ID)
+        assert [m.id for m in reloaded] == [1, 2]
+        assert reloaded[1].from_user_name == "Boris Volkov"
+        assert reloaded[1].from_user_username == "boris_v"
+        assert reloaded[1].author_signature == "Admin"
 
 
 class TestDeleteMessages:
