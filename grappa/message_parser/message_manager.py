@@ -65,12 +65,16 @@ class MessageManager:
         include_media: bool = True,
         media_dir: Optional[Path] = None,
         limit: int = 0,
+        page_delay: float = 0.0,
+        keep_last: Optional[int] = None,
     ) -> List[MessageInfo]:
         """Fetch only messages newer than the local cache and merge them in.
 
-        On first run (empty cache) this downloads the whole chat history.
+        On first run (empty cache) this downloads the whole chat history
+        (at most `limit` newest messages when it is set).
         Edited/deleted messages older than the last cached one are not
-        refreshed - the sync only moves forward.
+        refreshed - the sync only moves forward. `page_delay` paces long
+        history downloads; `keep_last` caps the cached messages of the chat.
         """
         resolved = await self.chat_manager.resolve_chat(chat_ref)
         async with self._client_context() as client:
@@ -84,12 +88,13 @@ class MessageManager:
                 chat_id=resolved,
                 limit=limit,
                 stop_before_id=last_cached_id,
+                page_delay=page_delay,
             )
             if include_media:
                 messages = await self._download_media(client, messages, media_dir)
 
         if messages:
-            await self.storage.save_messages(resolved, messages)
+            await self.storage.save_messages(resolved, messages, keep_last=keep_last)
         return messages
 
     async def send_message(

@@ -222,6 +222,9 @@ class MessageInfo(BaseModel):
     media_file_name: Optional[str] = Field(
         default=None, description="Original media file name from Telegram"
     )
+    media_file_size: Optional[int] = Field(
+        default=None, description="Media file size in bytes when reported by Telegram"
+    )
     downloaded_media_path: Optional[Path] = Field(
         default=None, description="Local downloaded media path"
     )

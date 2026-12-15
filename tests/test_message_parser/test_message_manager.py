@@ -50,14 +50,23 @@ class FakeClient:
         limit: int = 100,
         offset_date: Optional[datetime] = None,
         stop_before_id: Optional[int] = None,
+        page_delay: float = 0.0,
     ) -> List[MessageInfo]:
         """Return served messages newer than stop_before_id."""
         self.calls.append(
-            {"chat_id": chat_id, "limit": limit, "stop_before_id": stop_before_id}
+            {
+                "chat_id": chat_id,
+                "limit": limit,
+                "stop_before_id": stop_before_id,
+                "page_delay": page_delay,
+            }
         )
-        if stop_before_id is None:
-            return list(self.messages)
-        return [m for m in self.messages if m.id > stop_before_id]
+        found = [
+            m
+            for m in self.messages
+            if stop_before_id is None or m.id > stop_before_id
+        ]
+        return found[:limit] if limit else found
 
     async def download_message_media(
         self, message: MessageInfo, output_dir: Path
@@ -143,6 +152,25 @@ class TestSyncChat:
         assert client.calls[0]["stop_before_id"] == 2
         cached = await storage.load_messages(CHAT_ID)
         assert [m.id for m in cached] == [1, 2, 3, 4]
+
+    @pytest.mark.asyncio
+    async def test_limited_sync_keeps_newest_cached_messages(
+        self, storage: CacheStorage, tmp_path: Path
+    ) -> None:
+        """limit and page_delay reach the client; keep_last trims the cache."""
+        await storage.save_messages(CHAT_ID, [make_message(1), make_message(2)])
+        client = FakeClient([make_message(i) for i in (6, 5, 4, 3)])
+        manager = make_manager(storage, client, tmp_path)
+
+        new_messages = await manager.sync_chat(
+            CHAT_ID, include_media=False, limit=3, page_delay=0.5, keep_last=3
+        )
+
+        assert [m.id for m in new_messages] == [6, 5, 4]
+        assert client.calls[0]["limit"] == 3
+        assert client.calls[0]["page_delay"] == 0.5
+        cached = await storage.load_messages(CHAT_ID)
+        assert [m.id for m in cached] == [4, 5, 6]
 
     @pytest.mark.asyncio
     async def test_sync_downloads_media_for_new_messages(

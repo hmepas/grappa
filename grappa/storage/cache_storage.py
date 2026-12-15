@@ -107,8 +107,10 @@ class CacheStorage:
                 continue
         return folders
 
-    async def save_messages(self, chat_id: int, messages: List[MessageInfo]) -> None:
-        """Merge and persist messages for a chat."""
+    async def save_messages(
+        self, chat_id: int, messages: List[MessageInfo], keep_last: Optional[int] = None
+    ) -> None:
+        """Merge and persist messages for a chat, keeping the newest `keep_last`."""
         existing = {m.id: m for m in await self.load_messages(chat_id)}
         for message in messages:
             cached = existing.get(message.id)
@@ -122,6 +124,8 @@ class CacheStorage:
                 )
             existing[message.id] = message
         ordered = sorted(existing.values(), key=lambda m: (m.date, m.id))
+        if keep_last is not None:
+            ordered = ordered[-keep_last:] if keep_last > 0 else []
         payload = [message.model_dump(mode="json") for message in ordered]
         self._write_json(self.messages_file(chat_id), payload)
 

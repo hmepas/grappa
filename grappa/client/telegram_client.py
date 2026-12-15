@@ -1,5 +1,6 @@
 """Main Telegram client implementation."""
 
+import asyncio
 import logging
 import os
 import struct
@@ -31,6 +32,10 @@ from grappa.data.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+HISTORY_PAGE = 100
+PAGES_WITHOUT_DELAY = 3
 
 
 def _opt_str(obj: object, attr: str) -> Optional[str]:
@@ -490,6 +495,7 @@ class TelegramClient:
         offset_date: Optional[datetime] = None,
         stop_before_id: Optional[int] = None,
         max_id: Optional[int] = None,
+        page_delay: float = 0.0,
     ) -> List[MessageInfo]:
         """Get recent chat messages.
 
@@ -497,6 +503,8 @@ class TelegramClient:
         iteration stops at the first message with id <= stop_before_id, so only
         the delta above already-known messages is fetched from Telegram.
         `max_id` starts the iteration at that id (inclusive) for paging.
+        `page_delay` pauses before every history page after the first
+        PAGES_WITHOUT_DELAY pages.
         """
         if not self._client or not self._is_connected:
             raise RuntimeError("Client not connected")
@@ -516,6 +524,13 @@ class TelegramClient:
             if info.poll is not None and info.poll.is_anonymous is False:
                 await self._attach_poll_voters(chat_id, info)
             messages.append(info)
+            if (
+                page_delay > 0
+                and len(messages) % HISTORY_PAGE == 0
+                and len(messages) >= PAGES_WITHOUT_DELAY * HISTORY_PAGE
+                and len(messages) != limit
+            ):
+                await asyncio.sleep(page_delay)
         return messages
 
     async def _attach_poll_voters(
@@ -980,6 +995,7 @@ class TelegramClient:
             media_type=media_type,
             media_file_id=getattr(media_obj, "file_id", None),
             media_file_name=getattr(media_obj, "file_name", None),
+            media_file_size=_opt_int(media_obj, "file_size"),
             poll=self._convert_poll_to_info(poll) if poll is not None else None,
             topic_id=_opt_int(topic, "id"),
             topic_title=_opt_str(topic, "title"),

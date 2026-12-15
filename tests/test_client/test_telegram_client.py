@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pyrogram.enums import MessageMediaType
 from pyrogram.raw import functions
 from pyrogram.raw import types as raw_types
 
@@ -172,6 +173,36 @@ class TestTelegramClient:
 
         assert [m.id for m in messages] == [5, 4]
         assert consumed == [5, 4, 3]
+
+    @pytest.mark.asyncio
+    async def test_get_chat_messages_pauses_after_three_pages(self, client):
+        """page_delay sleeps before the 4th and later pages, never after the last."""
+        consumed = []
+
+        def get_chat_history(**kwargs):
+            async def generator():
+                for message_id in range(550, 550 - kwargs["limit"], -1):
+                    consumed.append(message_id)
+                    yield make_raw_message(message_id)
+
+            return generator()
+
+        client._client = MagicMock()
+        client._client.get_chat_history = get_chat_history
+        client._is_connected = True
+
+        sleeps = []
+
+        async def sleep(seconds):
+            sleeps.append(len(consumed))
+
+        with patch("grappa.client.telegram_client.asyncio.sleep", sleep):
+            messages = await client.get_chat_messages(
+                chat_id=-100123, limit=500, page_delay=0.35
+            )
+
+        assert len(messages) == 500
+        assert sleeps == [300, 400]
 
     @pytest.mark.asyncio
     async def test_get_chat_messages_passes_max_id(self, client):
@@ -576,6 +607,24 @@ class TestTelegramClient:
 
         assert (in_topic.topic_id, in_topic.topic_title) == (55, "Releases")
         assert (plain.topic_id, plain.topic_title) == (None, None)
+
+    def test_convert_message_media_file_size(self, client):
+        """Media file size is taken from the media object when Telegram reports it."""
+        base = dict(chat=SimpleNamespace(id=-100123), date=datetime(2026, 7, 1, tzinfo=timezone.utc))
+        video = client._convert_message_to_info(
+            SimpleNamespace(
+                id=17,
+                media=MessageMediaType.VIDEO,
+                video=SimpleNamespace(file_id="v", file_name="clip.mp4", file_size=104_857_600),
+                **base,
+            )
+        )
+        photo = client._convert_message_to_info(
+            SimpleNamespace(id=18, media=MessageMediaType.PHOTO, photo=SimpleNamespace(file_id="p"), **base)
+        )
+
+        assert (video.media_type, video.media_file_size) == ("video", 104_857_600)
+        assert (photo.media_type, photo.media_file_size) == ("photo", None)
 
     def test_convert_message_with_sender_chat_and_signature(self, client):
         """Channel posts and anonymous admins populate sender_chat fields."""
